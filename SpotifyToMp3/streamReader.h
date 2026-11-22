@@ -1,61 +1,27 @@
 #pragma once
-#include <vector>
 
-#include <pa_win_wasapi.h>
+#include <string>
 
+#include <portaudio.h>
 
-void exitPaError(PaError err);
-void debugS(const char* d...);
-
-static bool isPaInitialized = false;
+#include "errors.h"
 
 class streamReader
 {
-private:
-	PaDeviceInfo* inDevice;
-	PaDeviceInfo* outDevice;
-
-	std::vector<PaHostApiInfo *> hostApis;
-	std::vector<PaDeviceInfo *> devices;
-
 public:
-	const unsigned int inputChannels;
-	const unsigned int outputChannels;
-	const float sampleRate;
-	const unsigned int bufferLength;
+	streamReader() = default;
+	~streamReader();
 
-	streamReader(	unsigned int numInputChannels,
-					unsigned int numOutputChannels,
-					float sampleRate,
-					unsigned int bufferLength) :
-		inputChannels(numInputChannels),
-		outputChannels(numOutputChannels),
-		sampleRate(sampleRate),
-		bufferLength(bufferLength)
-	{		
-		if (!initializePA())
-			exitPaError(paUnanticipatedHostError);
-	}
+	streamReader(const streamReader&) = delete;
+	streamReader& operator=(const streamReader&) = delete;
 
-	~streamReader()
-	{
-		Pa_Terminate();
-	}
+	// Initialize PortAudio. Returns STM_ERR_AUDIO on failure.
+	STM_ERROR init();
 
-	int getDefaultDevices(void);
+	// Find the first device whose name contains `deviceName`.
+	// Returns STM_ERR_NOT_FOUND if none matches.
+	STM_ERROR findDevice(const std::string& deviceName, PaDeviceIndex& out) const;
 
 private:
-	int getHostsDevices(std::vector<PaHostApiInfo *> *hostApis, std::vector<PaDeviceInfo *> *devices);
-
-	bool initializePA(void)
-	{
-		PaError paErr = Pa_Initialize();
-		if (paErr != paNoError)
-			exitPaError(paErr);
-		isPaInitialized = true;
-		return true;
-	}
-
-
+	bool initialized = false;
 };
-

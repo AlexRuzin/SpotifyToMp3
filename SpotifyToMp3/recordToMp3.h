@@ -1,232 +1,260 @@
 #pragma once
 
-#include <iostream>
-#include <Windows.h>
-#include <string>
-#include <signal.h> 
+#include <algorithm>
+#include <cstdint>
 #include <fstream>
+#include <string>
 #include <vector>
 
 #include <lame/lame.h>
 #include <portaudio.h>
 
-// Default parameters
-const int lameEncoderQuality = 0;
+#include "errors.h"
+#include "logger.h"
 
-// Prototyping
-static void debug(const char* d...);
+struct Id3Tags {
+	std::string artist;
+	std::string title;
+	std::string album;
+	unsigned int year = 0;
+};
 
+// Encodes PCM samples to an MP3 file using LAME.
 class mp3Encoder {
 public:
-	int sampleRate;
-	int channels;
-	int bitrate;
-	std::string fileName;
+	mp3Encoder() = default;
 
-	std::ofstream onf;
-
-private:
-	std::vector<char> buf;
-	lame_global_flags* lameFlags;
-
-public:
-	mp3Encoder(int sampleRate, int channels, int bitrate, std::string fileName) :
-		onf(fileName.c_str(), std::ios::binary)
+	~mp3Encoder()
 	{
-		std::ifstream f(fileName.c_str());
-		if (f.good()) {
-			f.close();
-			const int fResult = remove(fileName.c_str());
-			if (!fResult) {
-				std::cout << "[+] Failed to remove file: " + fileName << std::endl;
-				ExitProcess(1);
-			}
-			std::cout << "[+] Cleaned file: " + fileName << std::endl;
+		close();
+	}
+
+	mp3Encoder(const mp3Encoder&) = delete;
+	mp3Encoder& operator=(const mp3Encoder&) = delete;
+
+	// Create the output file and configure LAME.
+	// Returns STM_ERR_IO if the file cannot be created, STM_ERR_ENCODER if LAME fails.
+	STM_ERROR open(int sampleRate, int channels, int bitrateKbps, const std::string& fileName, const Id3Tags& tags)
+	{
+		close();
+
+		out.open(fileName, std::ios::binary | std::ios::trunc);
+		if (!out) {
+			logger::error("Failed to open output file: ", fileName);
+
+			return STM_ERR_IO;
 		}
 
-		sampleRate = sampleRate;
-		channels = channels;
-		bitrate = bitrate;
-		fileName = fileName;
+		lameFlags = lame_init();
+		if (!lameFlags) {
+			logger::error("Failed to initialize LAME");
+			close();
+
+			return STM_ERR_ENCODER;
+		}
 
 		buf.resize(1024 * 128);
-		lameFlags = lame_init();
-		if (!lame_init()) {
-			ExitProcess(-1);
-		}
 
 		lame_set_in_samplerate(lameFlags, sampleRate);
-		lame_set_brate(lameFlags, bitrate);
-		lame_set_num_channels(lameFlags, channels);
 		lame_set_out_samplerate(lameFlags, sampleRate);
+		lame_set_num_channels(lameFlags, channels);
+		lame_set_brate(lameFlags, bitrateKbps);
 
-		lame_init_params(this->lameFlags);
-	}
-
-	static int paCallback_i32(const void* input, void* output,
-		unsigned long frameCount, const PaStreamCallbackTimeInfo* timeInfo,
-		PaStreamCallbackFlags statusFlags, void* userData)
-	{
-		mp3Encoder* encPtr = (mp3Encoder*)userData;
-		const int32_t** pc = (const int32_t**)input;
-		encPtr->encode_sep(pc[0], pc[1], frameCount);
-
-		return 0;
-	}
-
-	void encode_inter(const  short* s, int samples)
-	{
-		int n = lame_encode_buffer_interleaved(lameFlags, (short int*)s, samples, (unsigned char*)&buf[0], buf.size());
-		onf.write(&buf[0], n);
-	}
-
-	void encode_sep(const int32_t* L, const int32_t* R, int samples)
-	{
-		int n = lame_encode_buffer_int(lameFlags, (int32_t*)L, (int32_t*)R, samples, (unsigned char*)&buf[0], buf.size());
-		onf.write(&buf[0], n);
-	}
-
-	void encode_sep(const int16_t* L, const int16_t* R, int samples)
-	{
-		int n = lame_encode_buffer(lameFlags, (int16_t*)L, (int16_t*)R, samples, (unsigned char*)&buf[0], buf.size());
-		onf.write(&buf[0], n);
-	}
-
-	int writeId3(
-		std::string artistName,
-		std::string trackName,
-		std::string albumName,
-		unsigned int year
-	)
-	{
+		// Tags must be set before lame_init_params() so that LAME writes them
+		// into the stream (ID3v2 at the start, ID3v1 on flush).
 		id3tag_init(lameFlags);
-		id3tag_set_title(lameFlags, trackName.c_str());
-		id3tag_set_artist(lameFlags, artistName.c_str());
-		id3tag_set_album(lameFlags, albumName.c_str());
-		id3tag_set_year(lameFlags, std::to_string(year).c_str());
+		id3tag_set_title(lameFlags, tags.title.c_str());
+		id3tag_set_artist(lameFlags, tags.artist.c_str());
+		id3tag_set_album(lameFlags, tags.album.c_str());
+		if (tags.year) {
+			id3tag_set_year(lameFlags, std::to_string(tags.year).c_str());
+		}
+
 		id3tag_set_comment(lameFlags, "https://github.com/AlexRuzin/SpotifyToMp3");
 
-		return 0;
+		if (lame_init_params(lameFlags) < 0) {
+			logger::error("Invalid LAME encoder parameters");
+
+			// Not initialized, so release without flushing
+			lame_close(lameFlags);
+			lameFlags = nullptr;
+			close();
+
+			return STM_ERR_ENCODER;
+		}
+
+		return STM_OK;
 	}
+
+	bool isOpen() const
+	{
+		return lameFlags != nullptr;
+	}
+
+	// Flush remaining audio to the file and release LAME. Safe to call more than once.
+	void close()
+	{
+		if (lameFlags) {
+			flush();
+			lame_close(lameFlags);
+			lameFlags = nullptr;
+		}
+
+		if (out.is_open()) {
+			out.close();
+		}
+	}
+
+	void encode(const int32_t* left, const int32_t* right, int samples)
+	{
+		write(lame_encode_buffer_int(lameFlags, left, right, samples, outBuf(), outBufSize()));
+	}
+
+	void encode(const int16_t* left, const int16_t* right, int samples)
+	{
+		write(lame_encode_buffer(lameFlags, left, right, samples, outBuf(), outBufSize()));
+	}
+
+private:
+	std::ofstream out;
+	std::vector<unsigned char> buf;
+	lame_global_flags* lameFlags = nullptr;
 
 	void flush()
 	{
-		int n = lame_encode_flush(lameFlags, (unsigned char*)&buf[0], buf.size());
-		onf.write(&buf[0], n);
+		write(lame_encode_flush(lameFlags, outBuf(), outBufSize()));
+		out.flush();
+	}
+
+	unsigned char* outBuf()
+	{
+		return buf.data();
+	}
+
+	int outBufSize() const
+	{
+		return static_cast<int>(buf.size());
+	}
+
+	void write(int bytes)
+	{
+		if (bytes > 0) {
+			out.write(reinterpret_cast<const char*>(buf.data()), bytes);
+		}
 	}
 };
 
+// Records from a PortAudio input device straight into an MP3 file.
 class recordToMp3 {
 public:
-	std::string filename;
+	static constexpr int bitrateKbps = 320;
 
-	std::string deviceName;
-	int targetDevice;
-	double streamRate;
-
-	PaDeviceInfo* device;
-	PaStream* pAStream;
-	PaStreamParameters* streamParams;
-
-	mp3Encoder* encoder;
-
-public:
-	recordToMp3(std::string filename) :
-		targetDevice(0),
-		pAStream(NULL),
-		filename(filename)
+	recordToMp3(const std::string& filename, PaDeviceIndex device, const Id3Tags& tags) :
+		filename(filename),
+		device(device),
+		tags(tags)
 	{
-		if (filename == "") {
-			debug("[!] filename cannot be NULL");
-			ExitProcess(1);
-		}
-		filename = filename;
 	}
 
-	~recordToMp3(void)
+	~recordToMp3()
 	{
-		Pa_CloseStream(this->pAStream);
+		close();
 	}
 
-	int selectPrimaryDevice(std::string deviceName)
+	recordToMp3(const recordToMp3&) = delete;
+	recordToMp3& operator=(const recordToMp3&) = delete;
+
+	// Open the input device and start encoding incoming audio.
+	STM_ERROR start()
 	{
-		this->deviceName = deviceName;
-		const int deviceCount = Pa_GetDeviceCount();
-		for (int i = 0; i < deviceCount; i++) {
-			if (std::string(Pa_GetDeviceInfo(i)->name).find(deviceName) != std::string::npos) {
-				this->device = const_cast<PaDeviceInfo*>(Pa_GetDeviceInfo(i));
-					std::cout << "[+] Using device: " << this->device << " Name: " << this->device->name << std::endl;
-				this->targetDevice = i;
-				break;
-			}
-			//std::cout << "[+] Skipping device" << Pa_GetDeviceInfo(i)->name << std::endl;
+		if (filename.empty()) {
+			logger::error("filename cannot be empty");
+
+			return STM_ERR_INVALID_ARG;
 		}
 
-		this->streamRate = this->device->defaultSampleRate;
-		std::cout << "[+] Default device sample rate: " + std::to_string(device->defaultSampleRate) << std::endl;
-		Sleep(3000);
+		const PaDeviceInfo* info = Pa_GetDeviceInfo(device);
+		if (!info) {
+			logger::error("Invalid PortAudio device");
 
-		return 0;
-	}
-
-	int openIntoStream(void)
-	{
-		this->streamParams = new(PaStreamParameters);
-		streamParams->channelCount = this->device->maxInputChannels;
-		streamParams->device = targetDevice;
-		streamParams->hostApiSpecificStreamInfo = NULL;
-		streamParams->sampleFormat = paInt32 | paNonInterleaved;
-		streamParams->suggestedLatency = this->device->defaultLowInputLatency;
-
-		this->encoder = new mp3Encoder(48000, streamParams->channelCount, 320000, this->filename);
-
-		int err = Pa_OpenStream(&this->pAStream,
-			streamParams,
-			NULL,
-			this->streamRate,
-			paFramesPerBufferUnspecified,
-			paNoFlag,
-			this->encoder->paCallback_i32,
-			(void *)this->encoder);
-		if (err) {
-			debug("[!] Error opening PA stream");
-			ExitProcess(0);
-		}
-		err = Pa_StartStream(this->pAStream);
-		if (err) {
-			debug("[!] Error in starting PA stream");
-			ExitProcess(0);
+			return STM_ERR_AUDIO;
 		}
 
-		return 0;
+		// LAME supports mono or stereo only
+		channels = std::min(info->maxInputChannels, 2);
+		if (channels < 1) {
+			logger::error("Device has no input channels: ", info->name);
+
+			return STM_ERR_AUDIO;
+		}
+
+		PaStreamParameters params{};
+		params.device = device;
+		params.channelCount = channels;
+		params.sampleFormat = paInt32 | paNonInterleaved;
+		params.suggestedLatency = info->defaultLowInputLatency;
+		params.hostApiSpecificStreamInfo = nullptr;
+
+		const int sampleRate = static_cast<int>(info->defaultSampleRate);
+		const STM_ERROR encErr = encoder.open(sampleRate, channels, bitrateKbps, filename, tags);
+		if (encErr != STM_OK) {
+			return encErr;
+		}
+
+		PaError err = Pa_OpenStream(&stream, &params, nullptr, info->defaultSampleRate,
+			paFramesPerBufferUnspecified, paNoFlag, &recordToMp3::paCallback, this);
+		if (err != paNoError) {
+			stream = nullptr;
+			logger::error("Error opening PA stream: ", Pa_GetErrorText(err));
+			close();
+
+			return STM_ERR_AUDIO;
+		}
+
+		err = Pa_StartStream(stream);
+		if (err != paNoError) {
+			logger::error("Error starting PA stream: ", Pa_GetErrorText(err));
+			close();
+
+			return STM_ERR_AUDIO;
+		}
+
+		return STM_OK;
 	}
 
-	int writeId3(
-		std::string artistName,
-		std::string trackName,
-		std::string albumName,
-		unsigned int year
-	)
+	// Stop recording and finalize the MP3 file. Safe to call more than once.
+	void close()
 	{
-		return encoder->writeId3(artistName, trackName, albumName, year);
-	}
+		if (stream) {
+			Pa_StopStream(stream);
+			Pa_CloseStream(stream);
+			stream = nullptr;
+		}
 
-	int closeStreamAndWrite(void)
-	{
-		debug("[+] Gracefully closing current stream");
-		Pa_CloseStream(this->pAStream);
-
-		encoder->flush();
-		delete encoder;
-
-		return 0;
+		encoder.close();
 	}
 
 private:
+	const std::string filename;
+	const PaDeviceIndex device;
+	const Id3Tags tags;
 
+	int channels = 0;
+	PaStream* stream = nullptr;
+	mp3Encoder encoder;
+
+	static int paCallback(const void* input, void* /*output*/,
+		unsigned long frameCount, const PaStreamCallbackTimeInfo* /*timeInfo*/,
+		PaStreamCallbackFlags /*statusFlags*/, void* userData)
+	{
+		recordToMp3* self = static_cast<recordToMp3*>(userData);
+		if (input) {
+			const int32_t* const* planes = static_cast<const int32_t* const*>(input);
+			const int32_t* left = planes[0];
+			const int32_t* right = self->channels > 1 ? planes[1] : planes[0];
+			self->encoder.encode(left, right, static_cast<int>(frameCount));
+		}
+
+		return paContinue;
+	}
 };
-
-static void debug(const char* d...)
-{
-	std::cout << d;
-}

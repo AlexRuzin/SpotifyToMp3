@@ -1,230 +1,137 @@
 #pragma once
 
-#include <Windows.h>
-#include <string>
-#include <locale>
-#include <codecvt>
-#include <sstream>
-#include <vector>
-#include <assert.h>
+#include <condition_variable>
 #include <mutex>
-#include <rapidjson/rapidjson.h>
+#include <string>
+#include <thread>
+#include <vector>
+
 #include <rapidjson/document.h>
 
-#include <WinInet.h>
-
-#include <curl/curl.h>
-#include "base64.h"
-
-static size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp);
-static void curlError(int errorCode);
+#include "errors.h"
 
 class spotify
 {
-private:
-	CURL *curl;
-
-	std::string *accessToken;
-
-	// API sync mutext
-	std::mutex apiSync;
-
-	std::string *responseBuffer;
-
-	typedef struct {
-		std::string id;
-		std::string name;
-		std::string type;
-		bool isActive;
-		bool isPrivateSession;
-		bool isRestricted;
-		unsigned int volumePercent;
-
-	} SDEVICES, *PSDEVICES;
-	std::vector<SDEVICES> *sDevices;
-	std::string primaryDevice;
-	std::string primaryDeviceId;
-
-	std::string targetPlaylistId;
-
 public:
-
-	typedef struct {
+	struct TRACK {
 		std::string		id;
 		std::string		artistName;
 		std::string		trackName;
-		unsigned int	duration;
+		unsigned int	duration = 0; // ms
 		std::string		album;
-		unsigned int	year;
-		unsigned int	trackNumber;
+		unsigned int	year = 0;
+		unsigned int	trackNumber = 0;
 		std::string		genre;
-	} TRACK, * PTRACK;
+	};
 
-private:
-	std::vector<TRACK> trackList;
-
-	std::thread *refreshThread;
-
-public:
-	std::string clientId;
-	std::string clientSecret;
-	std::string *refreshToken;
-	unsigned int accessTokenRefreshRate;
-
-	spotify(std::string clientId, std::string clientSecret, unsigned int accessRefreshRate) :
-		clientId(clientId),
-		clientSecret(clientSecret),
-		accessTokenRefreshRate(accessRefreshRate),
-		refreshToken(NULL),
-		accessToken(NULL),
-		curl(NULL)
-	{
-		
-	}
-
-	spotify(std::string clientId, std::string clientSecret, std::string refreshToken, unsigned int accessRefreshRate) :
-		clientId(clientId),
-		clientSecret(clientSecret),
-		refreshToken(new std::string(refreshToken)),
-		accessTokenRefreshRate(accessRefreshRate),
-		accessToken(NULL),
-		curl(NULL)
-	{
-
-	}
-
-	// Start periodic refresh of access token
-	int startAccessTokenRefresh()
-	{
-		if (authRefreshToken()) {
-			std::cout << "[!] Error in refreshing token" << std::endl;
-			ExitProcess(1);
-		}
-
-		this->refreshThread = new std::thread(refreshTokenThread, accessTokenRefreshRate, this);
-
-		return 0;
-	}
-
-	// Obtain access token (client_credentials, obsolete)
-	int obtainAccessToken();
-
-	// Resume playback on default device
-	int cmdResumePlayback();
-
-	// Start playback of a specific track
-	int cmdResumePlaybackTrack(std::string trackId);
-
-	// Pause playback of a track
-	int cmdPausePlayback();
-
-	// Take string input, and return a list of playlists
-	typedef struct {
+	struct PLAYLIST {
 		std::string playlistName;
 		std::string owner;
 		std::string id;
 		std::string URI;
+		unsigned int numOfTracks = 0;
+	};
 
-		unsigned int numOfTracks;
-	} PLAYLIST, *PPLAYLIST;
-	const PLAYLIST *getPlaylistDetails(std::string playlistId);
-	const std::vector<PLAYLIST> *returnAllPlaylists(std::string playlistQueryString);
+	// accessRefreshRate is in minutes
+	spotify(std::string clientId, std::string clientSecret, unsigned int accessRefreshRate);
+	spotify(std::string clientId, std::string clientSecret, std::string refreshToken, unsigned int accessRefreshRate);
+	~spotify();
 
-	// Search for a playlist
-	int searchPlaylist(std::string playlist, std::string owner);
+	spotify(const spotify&) = delete;
+	spotify& operator=(const spotify&) = delete;
 
-	// Enum tracks in a playlist
-	int enumTracksPlaylist(std::string playlistId, unsigned int numOfTracks);
+	// Obtain an access token from the refresh token, then refresh it periodically in the background
+	STM_ERROR startAccessTokenRefresh();
 
-	// Determine primary audio device from input default device
-	int setPrimaryDevice(std::string deviceName);
+	// Obtain access token (client_credentials, obsolete)
+	STM_ERROR obtainAccessToken();
 
-	const std::vector<TRACK> getTrackList()
+	// Resume playback on the primary device
+	STM_ERROR cmdResumePlayback();
+
+	// Start playback of a specific track on the primary device
+	STM_ERROR cmdResumePlaybackTrack(const std::string& trackId);
+
+	// Pause playback on the primary device
+	STM_ERROR cmdPausePlayback();
+
+	// Fetch details for a single playlist
+	STM_ERROR getPlaylistDetails(const std::string& playlistId, PLAYLIST& out);
+
+	// Search for playlists matching a query string
+	STM_ERROR returnAllPlaylists(const std::string& playlistQueryString, std::vector<PLAYLIST>& out);
+
+	// Search for a playlist by exact name and owner; stores the result as the target playlist.
+	// Returns STM_ERR_NOT_FOUND if no playlist matches.
+	STM_ERROR searchPlaylist(const std::string& playlist, const std::string& owner);
+
+	// Enumerate all tracks in a playlist into the track list
+	STM_ERROR enumTracksPlaylist(const std::string& playlistId, unsigned int numOfTracks);
+
+	// Select the Spotify Connect device to play on. Returns STM_ERR_NOT_FOUND if it is not available.
+	STM_ERROR setPrimaryDevice(const std::string& deviceName);
+
+	const std::vector<TRACK>& getTrackList() const
 	{
-		return this->trackList;
+		return trackList;
 	}
 
-	// Get target playlist Id
-	const std::string getTargetPlaylistId()
+	const std::string& getTargetPlaylistId() const
 	{
-		return this->targetPlaylistId;
+		return targetPlaylistId;
 	}
 
-	~spotify(void)
+	// Block all API calls (including background token refresh) while the returned lock is held
+	std::unique_lock<std::mutex> holdApi()
 	{
-		//curl_easy_cleanup(this->curl);
-	}
-
-	void lockApi()
-	{
-		this->apiSync.lock();
-	}
-	void unlockApi()
-	{
-		this->apiSync.unlock();
+		return std::unique_lock<std::mutex>(apiSync);
 	}
 
 private:
-	// Generate an access token from a refresh token
-	int authRefreshToken();
+	struct SDEVICE {
+		std::string id;
+		std::string name;
+		std::string type;
+		bool isActive = false;
+		bool isPrivateSession = false;
+		bool isRestricted = false;
+		unsigned int volumePercent = 0;
+	};
 
-	static void refreshTokenThread(unsigned int refreshRate, spotify *s)
-	{
-		for(;;) {
-			Sleep(refreshRate * 1000 * 60);
-			if (s->authRefreshToken()) {
-				std::cout << "[!] Error in refreshing token" << std::endl;
-				ExitProcess(1);
-			}
-			std::cout << "[+] Access token refreshed" << std::endl;
-		}
-	}
+	const std::string clientId;
+	const std::string clientSecret;
+	const std::string refreshToken;
+	const unsigned int accessTokenRefreshRate;
 
-	std::vector<SDEVICES>* getDeviceList();
+	std::string accessToken;
+	std::string primaryDeviceId;
+	std::string targetPlaylistId;
+	std::vector<TRACK> trackList;
 
-	void setCurlResponseBuffer()
-	{
-		if (this->responseBuffer != NULL) {
-			delete this->responseBuffer;
-			this->responseBuffer = NULL;
-		}
-		this->responseBuffer = new std::string;
+	// Serializes all API calls
+	std::mutex apiSync;
 
-		curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
-		curl_easy_setopt(curl, CURLOPT_WRITEDATA, responseBuffer);
-	}
+	// Background token refresh
+	std::thread refreshThread;
+	std::mutex stopMutex;
+	std::condition_variable stopCv;
+	bool stopRequested = false;
 
-	void setCurlUri(CURL* c, std::string URI, std::string verb)
-	{
-		curl_easy_setopt(curl, CURLOPT_URL, URI.c_str());
-		curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, false);
-		curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, verb.c_str());
-	}
+	// Generate an access token from the refresh token
+	STM_ERROR authRefreshToken();
+	void refreshTokenLoop();
 
-	struct curl_slist* returnAuthHeader()
-	{
-		std::string authBearer = "Authorization: Bearer " + *this->accessToken + "";
-		struct curl_slist* chunk = NULL;
-		return curl_slist_append(chunk, authBearer.c_str());
-	}
+	STM_ERROR getDeviceList(std::vector<SDEVICE>& out);
+
+	// Perform an HTTP request and store the response body in `response`.
+	// Returns STM_ERR_NETWORK on transport errors. The caller must hold apiSync.
+	STM_ERROR request(const std::string& verb, const std::string& url,
+		const std::vector<std::string>& headers, const std::string* body, std::string& response);
+
+	// Same as request(), with the bearer token attached. Returns STM_ERR_AUTH without a token.
+	STM_ERROR authedRequest(const std::string& verb, const std::string& url,
+		const std::string* body, std::string& response);
+
+	// Authenticated GET whose response is parsed as JSON. The caller must hold apiSync.
+	STM_ERROR getJson(const std::string& url, rapidjson::Document& doc);
 };
-
-static void curlError(int errorCode)
-{
-	std::stringstream ss;
-	ss << errorCode;
-	std::string s;
-	ss >> s;
-	std::cout << "[!] CURL error: " << s << std::endl;
-	ExitProcess(errorCode);
-}
-
-static size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp)
-{
-	((std::string*)userp)->append((char*)contents, size * nmemb);
-	return size * nmemb;
-}
-
-
-
-

@@ -1,440 +1,605 @@
-#include <cctype>
-#include <iomanip>
-#include <sstream>
-#include <string>
-#include <regex>
-
 #include "spotify.h"
 
-std::string url_encode(const std::string& value);
+#include <cctype>
+#include <chrono>
+#include <cstdlib>
+#include <iomanip>
+#include <memory>
+#include <sstream>
 
-int spotify::authRefreshToken()
+#include <curl/curl.h>
+#include <rapidjson/document.h>
+
+#include "base64.h"
+#include "logger.h"
+
+namespace {
+
+const std::string accountsApi = "https://accounts.spotify.com/api/token";
+const std::string webApi = "https://api.spotify.com/v1";
+
+// Used when the config does not specify a refresh interval. Access tokens expire after 60 minutes.
+constexpr unsigned int defaultRefreshRateMinutes = 30;
+
+std::string url_encode(const std::string& value)
 {
-	if (this->refreshToken == NULL) {
-		std::cout << "[!] refreshToken cannot be NULL with authRefreshToken()" << std::endl;
-		return -1;
-	}
-
-	this->apiSync.lock();
-	assert(this->curl == NULL);
-
-	this->curl = curl_easy_init();
-
-	setCurlResponseBuffer();
-	setCurlUri(curl, "https://accounts.spotify.com/api/token", "POST");
-
-	std::string postData = "grant_type=refresh_token&refresh_token=" + *refreshToken +
-		"&client_id=" + clientId + "&client_secret=" + clientSecret;
-	std::cout << postData << std::endl;
-	curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postData.c_str());
-
-	int rc = curl_easy_perform(curl);
-	if (rc != CURLE_OK) {
-		curlError(rc);
-		return rc;
-	}
-	curl_easy_cleanup(curl);
-	this->curl = NULL;
-
-	rapidjson::Document jsonDoc;
-	jsonDoc.Parse(responseBuffer->c_str());
-	assert(jsonDoc.HasMember("access_token"));
-	if (this->accessToken != NULL) {
-		delete accessToken;
-		accessToken = NULL;
-	}
-	this->accessToken = new std::string(jsonDoc["access_token"].GetString());
-
-	std::cout << "[+] Access Token: " << *this->accessToken << std::endl;
-
-	this->apiSync.unlock();
-	return 0;
-}
-
-int spotify::obtainAccessToken()
-{
-	this->apiSync.lock();
-	assert(this->curl == NULL);
-
-	this->curl = curl_easy_init();
-
-	setCurlResponseBuffer();
-	setCurlUri(curl, "https://accounts.spotify.com/api/token", "POST");
-
-	std::string raw = clientId + ":" + clientSecret;
-	std::string encoded = "Authorization: Basic " + base64_encode((const BYTE*)raw.c_str(), raw.length());
-	struct curl_slist* chunk = NULL;
-	chunk = curl_slist_append(chunk, encoded.c_str());
-	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, chunk);
-
-	std::string postData = "grant_type=client_credentials";
-	curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postData.c_str());
-
-	int rc = curl_easy_perform(curl);
-	if (rc != CURLE_OK) {
-		curlError(rc);
-	}
-	curl_easy_cleanup(curl);
-	this->curl = NULL;
-
-	rapidjson::Document jsonDoc;
-	jsonDoc.Parse(responseBuffer->c_str());
-	assert(jsonDoc.HasMember("access_token"));
-	this->accessToken = new std::string(jsonDoc["access_token"].GetString());
-
-	this->apiSync.unlock();
-
-	return 0;
-}
-
-int spotify::cmdPausePlayback()
-{
-	assert(this->primaryDeviceId != "");
-	this->apiSync.lock();
-	assert(this->curl == NULL);
-
-	this->curl = curl_easy_init();
-
-	setCurlResponseBuffer();
-	setCurlUri(curl, "https://api.spotify.com/v1/me/player/pause?device_id=" + this->primaryDeviceId, "PUT");
-
-	struct curl_slist* chunk = returnAuthHeader();
-	chunk = curl_slist_append(chunk, "Content-Length: 0");
-	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, chunk);
-
-	int rc = curl_easy_perform(curl);
-	if (rc != CURLE_OK) {
-		curlError(rc);
-	}
-	curl_easy_cleanup(curl);
-	this->curl = NULL;
-
-	this->apiSync.unlock();
-	return 0;
-}
-
-int spotify::cmdResumePlaybackTrack(std::string trackId)
-{
-	assert(this->primaryDeviceId != "");
-	this->apiSync.lock();
-	assert(this->curl == NULL);
-
-	this->curl = curl_easy_init();
-
-	setCurlResponseBuffer();
-	setCurlUri(curl, "https://api.spotify.com/v1/me/player/play?device_id=" + this->primaryDeviceId, "PUT");
-
-	struct curl_slist* chunk = returnAuthHeader();
-	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, chunk);
-
-	//{"uris": ["spotify:track:4iV5W9uYEdYUVa79Axb7Rh", "spotify:track:1301WleyT98MSxVHPZCA6M"] }
-	std::string postData = "{ \"uris\": [\"spotify:track:" + trackId + "\"] }";
-	curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postData.c_str());
-
-	int rc = curl_easy_perform(curl);
-	if (rc != CURLE_OK) {
-		curlError(rc);
-	}
-	curl_easy_cleanup(curl);
-	this->curl = NULL;
-
-	if (this->responseBuffer == NULL || *this->responseBuffer != "") {
-		std::cout << "[!] Invalid response buffer for resume playback" << std::endl;
-		std::cout << *responseBuffer;
-		this->apiSync.unlock();
-		return -1;
-	}
-
-	this->apiSync.unlock();
-	return 0;
-}
-
-int spotify::cmdResumePlayback()
-{
-	assert(this->primaryDeviceId != "");
-	this->apiSync.lock();
-	assert(this->curl == NULL);
-
-	// curl -X PUT "https://api.spotify.com/v1/me/player/play" -H "Authorization: Bearer {your access token}"
-
-	this->curl = curl_easy_init();
-
-	setCurlResponseBuffer();
-	setCurlUri(curl, "https://api.spotify.com/v1/me/player/play?device_id=" + this->primaryDeviceId, "PUT");
-
-	struct curl_slist* chunk = returnAuthHeader();
-	chunk = curl_slist_append(chunk, "Content-Length: 0");
-	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, chunk);
-
-	int rc = curl_easy_perform(curl);
-	if (rc != CURLE_OK) {
-		curlError(rc);
-	}
-	curl_easy_cleanup(curl);
-	this->curl = NULL;
-
-	this->apiSync.unlock();
-	return 0;
-}
-
-std::vector<spotify::SDEVICES>* spotify::getDeviceList()
-{
-	this->apiSync.lock();
-	assert(this->accessToken != NULL);
-	assert(this->curl == NULL);
-
-	this->curl = curl_easy_init();
-
-	setCurlResponseBuffer();
-	setCurlUri(curl, "https://api.spotify.com/v1/me/player/devices", "GET");
-
-	struct curl_slist* chunk = returnAuthHeader();
-	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, chunk);
-
-	int rc = curl_easy_perform(curl);
-	if (rc != CURLE_OK) {
-		curlError(rc);
-	}
-	curl_easy_cleanup(curl);
-	this->curl = NULL;
-
-	std::vector<SDEVICES>* out = new(std::vector<SDEVICES>);
-
-	rapidjson::Document jsonDoc;
-	jsonDoc.Parse(responseBuffer->c_str());
-	assert(jsonDoc.HasMember("devices"));
-	const rapidjson::Value& deviceArray = jsonDoc["devices"];
-	assert(deviceArray.IsArray());
-	for (rapidjson::SizeType i = 0; i < deviceArray.Size(); i++) {
-		out->push_back(SDEVICES{
-			std::string(deviceArray[i]["id"].GetString()),
-			std::string(deviceArray[i]["name"].GetString()),
-			std::string(deviceArray[i]["type"].GetString()),
-			deviceArray[i]["is_active"].GetBool(),
-			deviceArray[i]["is_private_session"].GetBool(),
-			deviceArray[i]["is_restricted"].GetBool(),
-			deviceArray[i]["volume_percent"].GetUint()
-			});
-	}
-
-	this->apiSync.unlock();
-	return out;
-}
-
-int spotify::searchPlaylist(std::string playlist, std::string owner)
-{
-	this->apiSync.lock();
-	assert(this->curl == NULL);
-
-	// curl -X GET "https://api.spotify.com/v1/search?q=bob&type=artist&offset=20&limit=2" -H "Authorization: Bearer {your access token}"
-	this->curl = curl_easy_init();
-
-	setCurlResponseBuffer();
-	setCurlUri(curl, "https://api.spotify.com/v1/search?q=" + url_encode(playlist) + "&type=playlist", "GET");
-	struct curl_slist* chunk = returnAuthHeader();
-	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, chunk);
-
-	int rc = curl_easy_perform(curl);
-	if (rc != CURLE_OK) {
-		curlError(rc);
-	}
-	curl_easy_cleanup(curl);
-	this->curl = NULL;
-
-	rapidjson::Document jsonDoc;
-	jsonDoc.Parse(responseBuffer->c_str());
-	assert(jsonDoc.HasMember("playlists"));
-	const rapidjson::Value& itemArray = jsonDoc["playlists"]["items"];
-	assert(itemArray.IsArray());
-
-	// Iterate playlists
-	for (rapidjson::SizeType i = 0; i < itemArray.Size(); i++) {
-		if (itemArray[i]["name"].GetString() == playlist && 
-			itemArray[i]["owner"]["display_name"].GetString() == owner) {
-			this->targetPlaylistId = itemArray[i]["id"].GetString();
-			this->apiSync.unlock();
-			return 0;
-		}
-	}
-
-	this->apiSync.unlock();
-	return -1;
-}
-
-const std::vector<spotify::PLAYLIST> *spotify::returnAllPlaylists(std::string playlistQueryString)
-{
-	this->apiSync.lock();
-	assert(this->curl == NULL);
-
-	// curl -X GET "https://api.spotify.com/v1/search?q=bob&type=artist&offset=20&limit=2" -H "Authorization: Bearer {your access token}"
-	this->curl = curl_easy_init();
-
-	setCurlResponseBuffer();
-	setCurlUri(curl, "https://api.spotify.com/v1/search?q=" + url_encode(playlistQueryString) + "&type=playlist", "GET");
-	struct curl_slist* chunk = returnAuthHeader();
-	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, chunk);
-
-	int rc = curl_easy_perform(curl);
-	if (rc != CURLE_OK) {
-		curlError(rc);
-	}
-	curl_easy_cleanup(curl);
-	this->curl = NULL;
-
-	rapidjson::Document jsonDoc;
-	jsonDoc.Parse(responseBuffer->c_str());
-	assert(jsonDoc.HasMember("playlists"));
-	const rapidjson::Value& itemArray = jsonDoc["playlists"]["items"];
-	assert(itemArray.IsArray());
-
-	std::vector<spotify::PLAYLIST>* o = new std::vector<spotify::PLAYLIST>();
-	for (rapidjson::SizeType i = 0; i < itemArray.Size(); i++) {
-		o->push_back(spotify::PLAYLIST{
-				itemArray[i]["name"].GetString(),
-				itemArray[i]["owner"]["display_name"].GetString(),
-				itemArray[i]["id"].GetString(),
-				itemArray[i]["href"].GetString(),
-				itemArray[i]["tracks"]["total"].GetUint()
-			});
-	}
-
-	this->apiSync.unlock();
-	return const_cast<const std::vector<spotify::PLAYLIST>*>(o);
-}
-
-const spotify::PLAYLIST *spotify::getPlaylistDetails(std::string playlistId)
-{
-	this->apiSync.lock();
-	assert(this->curl == NULL);
-
-	// curl -X GET "https://api.spotify.com/v1/playlists/21THa8j9TaSGuXYNBU5tsC/tracks" -H "Authorization: Bearer {your access token}"
-
-	this->curl = curl_easy_init();
-	setCurlResponseBuffer();
-	setCurlUri(curl, "https://api.spotify.com/v1/playlists/" + playlistId, "GET");
-	struct curl_slist* chunk = returnAuthHeader();
-	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, chunk);
-
-	int rc = curl_easy_perform(curl);
-	if (rc != CURLE_OK) {
-		curlError(rc);
-	}
-	curl_easy_cleanup(curl);
-	this->curl = NULL;
-
-	rapidjson::Document jsonDoc;
-	jsonDoc.Parse(responseBuffer->c_str());
-	assert(jsonDoc.HasMember("name"));
-	assert(jsonDoc.HasMember("owner"));
-	assert(jsonDoc.HasMember("id"));
-	assert(jsonDoc.HasMember("href"));
-	assert(jsonDoc.HasMember("tracks"));
-
-	const rapidjson::Value& tracksDetails = jsonDoc["tracks"];
-	assert(tracksDetails.HasMember("total"));
-
-	spotify::PLAYLIST* o = new spotify::PLAYLIST{
-		jsonDoc["name"].GetString(),
-		jsonDoc["owner"]["display_name"].GetString(),
-		jsonDoc["id"].GetString(),
-		jsonDoc["href"].GetString(),
-		tracksDetails["total"].GetUint()
-	};
-
-	this->apiSync.unlock();
-	return o;
-}
-
-int spotify::enumTracksPlaylist(std::string playlistId, unsigned int numOfTracks)
-{
-	this->apiSync.lock();
-	assert(this->curl == NULL);
-
-	while (this->trackList.size() != numOfTracks) {
-		this->curl = curl_easy_init();
-		setCurlResponseBuffer();
-		setCurlUri(curl, "https://api.spotify.com/v1/playlists/" + 
-			playlistId + "/tracks?offset=" + std::to_string(trackList.size()), "GET");
-		struct curl_slist* chunk = returnAuthHeader();
-		curl_easy_setopt(curl, CURLOPT_HTTPHEADER, chunk);
-
-		int rc = curl_easy_perform(curl);
-		if (rc != CURLE_OK) {
-			curlError(rc);
-		}
-		curl_easy_cleanup(curl);
-		this->curl = NULL;
-
-		rapidjson::Document jsonDoc;
-		jsonDoc.Parse(responseBuffer->c_str());
-		assert(jsonDoc.HasMember("items"));
-		const rapidjson::Value& itemArray = jsonDoc["items"];
-		assert(itemArray.IsArray());
-		for (rapidjson::SizeType i = 0; i < itemArray.Size(); i++) {
-			const std::string dateAdded = std::string(itemArray[i]["added_at"].GetString());
-			std::regex reg("(\\d{4})-\\d{1,2}-\\d{1,2}.*");
-			std::smatch m;
-			std::regex_search(dateAdded, m, reg);
-			std::string* out = NULL;
-			for (auto x : m) out = new std::string(x);
-
-			const rapidjson::Value& track = itemArray[i]["track"];
-			this->trackList.push_back(TRACK{
-					track["id"].GetString(),
-					track["artists"][0]["name"].GetString(),
-					track["name"].GetString(),
-					track["duration_ms"].GetUint(),
-					track["album"]["name"].GetString(),
-					(unsigned int)std::stoi(*out),
-					track["track_number"].GetUint(),
-					"unknown"
-				});
-		}		
-	}
-
-	this->apiSync.unlock();
-	return 0;
-}
-
-int spotify::setPrimaryDevice(std::string deviceName)
-{
-	this->sDevices = getDeviceList();
-	if (sDevices->size() == 0) {
-		std::cout << "[!] Returned 0 physical devices" << std::endl;
-		return -1;
-	}
-
-	for (std::vector<SDEVICES>::iterator i = sDevices->begin(); i != sDevices->end(); ++i) {
-		if ((*i).name == deviceName) {
-			this->primaryDevice = deviceName;
-			this->primaryDeviceId = (*i).id;
-			return 0;
-		}
-	}
-
-	std::cout << "[!] Failed to find device: " << deviceName << std::endl;
-	return -1;
-}
-
-std::string url_encode(const std::string& value) {
 	std::ostringstream escaped;
 	escaped.fill('0');
-	escaped << std::hex;
+	escaped << std::hex << std::uppercase;
 
-	for (std::string::const_iterator i = value.begin(), n = value.end(); i != n; ++i) {
-		std::string::value_type c = (*i);
+	for (std::string::const_iterator i = value.begin(); i != value.end(); ++i) {
+		const unsigned char c = static_cast<unsigned char>(*i);
 
 		// Keep alphanumeric and other accepted characters intact
-		if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
-			escaped << c;
+		if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+			escaped << *i;
 			continue;
 		}
 
 		// Any other characters are percent-encoded
-		escaped << std::uppercase;
-		escaped << '%' << std::setw(2) << int((unsigned char)c);
-		escaped << std::nouppercase;
+		escaped << '%' << std::setw(2) << static_cast<int>(c);
 	}
 
 	return escaped.str();
+}
+
+size_t writeCallback(void* contents, size_t size, size_t nmemb, void* userp)
+{
+	static_cast<std::string*>(userp)->append(static_cast<char*>(contents), size * nmemb);
+
+	return size * nmemb;
+}
+
+// --- JSON helpers: tolerate missing / null fields instead of crashing ---
+
+const rapidjson::Value* member(const rapidjson::Value& v, const char* key)
+{
+	if (!v.IsObject()) {
+		return nullptr;
+	}
+
+	const rapidjson::Value::ConstMemberIterator it = v.FindMember(key);
+
+	return it != v.MemberEnd() ? &it->value : nullptr;
+}
+
+std::string getString(const rapidjson::Value& v, const char* key, const std::string& def = "")
+{
+	const rapidjson::Value* m = member(v, key);
+
+	return (m && m->IsString()) ? m->GetString() : def;
+}
+
+unsigned int getUint(const rapidjson::Value& v, const char* key, unsigned int def = 0)
+{
+	const rapidjson::Value* m = member(v, key);
+
+	return (m && m->IsUint()) ? m->GetUint() : def;
+}
+
+bool getBool(const rapidjson::Value& v, const char* key, bool def = false)
+{
+	const rapidjson::Value* m = member(v, key);
+
+	return (m && m->IsBool()) ? m->GetBool() : def;
+}
+
+// Returns the member, or logs and returns nullptr if it is missing
+const rapidjson::Value* requireMember(const rapidjson::Value& v, const char* key)
+{
+	const rapidjson::Value* m = member(v, key);
+	if (!m) {
+		logger::error("Spotify response is missing field: ", key);
+	}
+
+	return m;
+}
+
+// Returns the array member, or logs and returns nullptr if it is missing or not an array
+const rapidjson::Value* requireArray(const rapidjson::Value& v, const char* key)
+{
+	const rapidjson::Value* m = requireMember(v, key);
+	if (m && !m->IsArray()) {
+		logger::error("Spotify response field is not an array: ", key);
+
+		return nullptr;
+	}
+
+	return m;
+}
+
+// Parse a response body.
+// Returns STM_ERR_JSON if it is invalid JSON, STM_ERR_API if it is a Spotify error object.
+STM_ERROR parseResponse(const std::string& body, rapidjson::Document& doc)
+{
+	doc.Parse(body.c_str());
+	if (doc.HasParseError() || !doc.IsObject()) {
+		logger::error("Invalid JSON response from Spotify: ", body);
+
+		return STM_ERR_JSON;
+	}
+
+	const rapidjson::Value* err = member(doc, "error");
+	if (err) {
+		const std::string msg = err->IsString() ? err->GetString()
+			: getString(*err, "message", "unknown error");
+		logger::error("Spotify API error: ", msg);
+
+		return STM_ERR_API;
+	}
+
+	return STM_OK;
+}
+
+spotify::PLAYLIST parsePlaylist(const rapidjson::Value& v)
+{
+	spotify::PLAYLIST p;
+	p.playlistName = getString(v, "name");
+	p.id = getString(v, "id");
+	p.URI = getString(v, "href");
+
+	const rapidjson::Value* owner = member(v, "owner");
+	if (owner) {
+		p.owner = getString(*owner, "display_name");
+	}
+
+	const rapidjson::Value* tracks = member(v, "tracks");
+	if (tracks) {
+		p.numOfTracks = getUint(*tracks, "total");
+	}
+
+	return p;
+}
+
+// Extract the leading 4-digit year from an ISO date ("2020-01-31T..."), or 0
+unsigned int parseYear(const std::string& date)
+{
+	if (date.size() < 4) {
+		return 0;
+	}
+
+	unsigned int year = 0;
+	for (size_t i = 0; i < 4; i++) {
+		if (!std::isdigit(static_cast<unsigned char>(date[i]))) {
+			return 0;
+		}
+
+		year = year * 10 + static_cast<unsigned int>(date[i] - '0');
+	}
+
+	return year;
+}
+
+}
+
+spotify::spotify(std::string clientId, std::string clientSecret, unsigned int accessRefreshRate) :
+	spotify(std::move(clientId), std::move(clientSecret), "", accessRefreshRate)
+{
+}
+
+spotify::spotify(std::string clientId, std::string clientSecret, std::string refreshToken, unsigned int accessRefreshRate) :
+	clientId(std::move(clientId)),
+	clientSecret(std::move(clientSecret)),
+	refreshToken(std::move(refreshToken)),
+	accessTokenRefreshRate(accessRefreshRate ? accessRefreshRate : defaultRefreshRateMinutes)
+{
+}
+
+spotify::~spotify()
+{
+	{
+		std::lock_guard<std::mutex> lock(stopMutex);
+		stopRequested = true;
+	}
+
+	stopCv.notify_all();
+
+	if (refreshThread.joinable()) {
+		refreshThread.join();
+	}
+}
+
+STM_ERROR spotify::request(const std::string& verb, const std::string& url,
+	const std::vector<std::string>& headers, const std::string* body, std::string& response)
+{
+	response.clear();
+
+	std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), &curl_easy_cleanup);
+	if (!curl) {
+		logger::error("Failed to initialize CURL");
+
+		return STM_ERR_NETWORK;
+	}
+
+	struct curl_slist* rawHeaders = nullptr;
+	for (std::vector<std::string>::const_iterator i = headers.begin(); i != headers.end(); ++i) {
+		rawHeaders = curl_slist_append(rawHeaders, i->c_str());
+	}
+
+	std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headerList(rawHeaders, &curl_slist_free_all);
+
+	curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+	curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYPEER, 0L);
+	curl_easy_setopt(curl.get(), CURLOPT_CUSTOMREQUEST, verb.c_str());
+	curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, writeCallback);
+	curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &response);
+	if (headerList) {
+		curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headerList.get());
+	}
+
+	// Non-GET requests always carry a body (possibly empty) so that a Content-Length header is sent
+	static const std::string emptyBody;
+	if (body || verb != "GET") {
+		const std::string& data = body ? *body : emptyBody;
+		curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE, static_cast<long>(data.size()));
+		curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, data.c_str());
+	}
+
+	const CURLcode rc = curl_easy_perform(curl.get());
+	if (rc != CURLE_OK) {
+		logger::error("CURL error: ", curl_easy_strerror(rc));
+
+		return STM_ERR_NETWORK;
+	}
+
+	return STM_OK;
+}
+
+STM_ERROR spotify::authedRequest(const std::string& verb, const std::string& url,
+	const std::string* body, std::string& response)
+{
+	if (accessToken.empty()) {
+		logger::error("No access token; call startAccessTokenRefresh() first");
+
+		return STM_ERR_AUTH;
+	}
+
+	return request(verb, url, { "Authorization: Bearer " + accessToken }, body, response);
+}
+
+STM_ERROR spotify::getJson(const std::string& url, rapidjson::Document& doc)
+{
+	std::string response;
+	const STM_ERROR err = authedRequest("GET", url, nullptr, response);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	return parseResponse(response, doc);
+}
+
+STM_ERROR spotify::startAccessTokenRefresh()
+{
+	const STM_ERROR err = authRefreshToken();
+	if (err != STM_OK) {
+		return err;
+	}
+
+	if (!refreshThread.joinable()) {
+		refreshThread = std::thread(&spotify::refreshTokenLoop, this);
+	}
+
+	return STM_OK;
+}
+
+void spotify::refreshTokenLoop()
+{
+	const std::chrono::minutes interval(accessTokenRefreshRate);
+
+	std::unique_lock<std::mutex> lock(stopMutex);
+	while (!stopCv.wait_for(lock, interval, [this] { return stopRequested; })) {
+		lock.unlock();
+
+		const STM_ERROR err = authRefreshToken();
+		if (err != STM_OK) {
+			logger::error("Error in refreshing token: ", stmErrorString(err));
+			std::_Exit(1);
+		}
+
+		logger::info("Access token refreshed");
+		lock.lock();
+	}
+}
+
+STM_ERROR spotify::authRefreshToken()
+{
+	if (refreshToken.empty()) {
+		logger::error("refreshToken cannot be empty with authRefreshToken()");
+
+		return STM_ERR_AUTH;
+	}
+
+	std::lock_guard<std::mutex> lock(apiSync);
+
+	const std::string postData = "grant_type=refresh_token&refresh_token=" + url_encode(refreshToken) +
+		"&client_id=" + url_encode(clientId) + "&client_secret=" + url_encode(clientSecret);
+
+	std::string response;
+	STM_ERROR err = request("POST", accountsApi, { "Content-Type: application/x-www-form-urlencoded" }, &postData, response);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	rapidjson::Document doc;
+	err = parseResponse(response, doc);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	accessToken = getString(doc, "access_token");
+	if (accessToken.empty()) {
+		logger::error("Failed to refresh access token: response did not contain an access_token");
+
+		return STM_ERR_AUTH;
+	}
+
+	return STM_OK;
+}
+
+STM_ERROR spotify::obtainAccessToken()
+{
+	std::lock_guard<std::mutex> lock(apiSync);
+
+	const std::string raw = clientId + ":" + clientSecret;
+	const std::string authHeader = "Authorization: Basic " +
+		base64_encode(reinterpret_cast<const BYTE*>(raw.data()), raw.size());
+	const std::string postData = "grant_type=client_credentials";
+
+	std::string response;
+	STM_ERROR err = request("POST", accountsApi, { authHeader, "Content-Type: application/x-www-form-urlencoded" }, &postData, response);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	rapidjson::Document doc;
+	err = parseResponse(response, doc);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	accessToken = getString(doc, "access_token");
+
+	return accessToken.empty() ? STM_ERR_AUTH : STM_OK;
+}
+
+STM_ERROR spotify::cmdPausePlayback()
+{
+	if (primaryDeviceId.empty()) {
+		return STM_ERR_INVALID_ARG;
+	}
+
+	std::lock_guard<std::mutex> lock(apiSync);
+
+	std::string response;
+
+	return authedRequest("PUT", webApi + "/me/player/pause?device_id=" + primaryDeviceId, nullptr, response);
+}
+
+STM_ERROR spotify::cmdResumePlayback()
+{
+	if (primaryDeviceId.empty()) {
+		return STM_ERR_INVALID_ARG;
+	}
+
+	std::lock_guard<std::mutex> lock(apiSync);
+
+	std::string response;
+
+	return authedRequest("PUT", webApi + "/me/player/play?device_id=" + primaryDeviceId, nullptr, response);
+}
+
+STM_ERROR spotify::cmdResumePlaybackTrack(const std::string& trackId)
+{
+	if (primaryDeviceId.empty()) {
+		return STM_ERR_INVALID_ARG;
+	}
+
+	std::lock_guard<std::mutex> lock(apiSync);
+
+	const std::string body = "{ \"uris\": [\"spotify:track:" + trackId + "\"] }";
+	std::string response;
+	const STM_ERROR err = authedRequest("PUT", webApi + "/me/player/play?device_id=" + primaryDeviceId, &body, response);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	// Success is "204 No Content"; anything in the body is an error
+	if (!response.empty()) {
+		logger::error("Invalid response buffer for resume playback");
+		logger::print(response);
+
+		return STM_ERR_API;
+	}
+
+	return STM_OK;
+}
+
+STM_ERROR spotify::getDeviceList(std::vector<SDEVICE>& out)
+{
+	out.clear();
+	std::lock_guard<std::mutex> lock(apiSync);
+
+	rapidjson::Document doc;
+	const STM_ERROR err = getJson(webApi + "/me/player/devices", doc);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	const rapidjson::Value* devices = requireArray(doc, "devices");
+	if (!devices) {
+		return STM_ERR_JSON;
+	}
+
+	for (rapidjson::Value::ConstValueIterator i = devices->Begin(); i != devices->End(); ++i) {
+		out.push_back(SDEVICE{
+			getString(*i, "id"),
+			getString(*i, "name"),
+			getString(*i, "type"),
+			getBool(*i, "is_active"),
+			getBool(*i, "is_private_session"),
+			getBool(*i, "is_restricted"),
+			getUint(*i, "volume_percent")
+		});
+	}
+
+	return STM_OK;
+}
+
+STM_ERROR spotify::returnAllPlaylists(const std::string& playlistQueryString, std::vector<PLAYLIST>& out)
+{
+	out.clear();
+	std::lock_guard<std::mutex> lock(apiSync);
+
+	rapidjson::Document doc;
+	const STM_ERROR err = getJson(webApi + "/search?q=" + url_encode(playlistQueryString) + "&type=playlist", doc);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	const rapidjson::Value* playlists = requireMember(doc, "playlists");
+	if (!playlists) {
+		return STM_ERR_JSON;
+	}
+
+	const rapidjson::Value* items = requireArray(*playlists, "items");
+	if (!items) {
+		return STM_ERR_JSON;
+	}
+
+	for (rapidjson::Value::ConstValueIterator i = items->Begin(); i != items->End(); ++i) {
+		// The search endpoint can return null entries
+		if (i->IsObject()) {
+			out.push_back(parsePlaylist(*i));
+		}
+	}
+
+	return STM_OK;
+}
+
+STM_ERROR spotify::searchPlaylist(const std::string& playlist, const std::string& owner)
+{
+	std::vector<PLAYLIST> results;
+	const STM_ERROR err = returnAllPlaylists(playlist, results);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	for (std::vector<PLAYLIST>::const_iterator i = results.begin(); i != results.end(); ++i) {
+		if (i->playlistName == playlist && i->owner == owner) {
+			targetPlaylistId = i->id;
+
+			return STM_OK;
+		}
+	}
+
+	return STM_ERR_NOT_FOUND;
+}
+
+STM_ERROR spotify::getPlaylistDetails(const std::string& playlistId, PLAYLIST& out)
+{
+	std::lock_guard<std::mutex> lock(apiSync);
+
+	rapidjson::Document doc;
+	const STM_ERROR err = getJson(webApi + "/playlists/" + playlistId, doc);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	if (!requireMember(doc, "tracks")) {
+		return STM_ERR_JSON;
+	}
+
+	out = parsePlaylist(doc);
+
+	return STM_OK;
+}
+
+STM_ERROR spotify::enumTracksPlaylist(const std::string& playlistId, unsigned int numOfTracks)
+{
+	std::lock_guard<std::mutex> lock(apiSync);
+
+	unsigned int offset = 0;
+	while (offset < numOfTracks) {
+		rapidjson::Document doc;
+		const STM_ERROR err = getJson(webApi + "/playlists/" + playlistId + "/tracks?offset=" + std::to_string(offset), doc);
+		if (err != STM_OK) {
+			return err;
+		}
+
+		const rapidjson::Value* items = requireArray(doc, "items");
+		if (!items) {
+			return STM_ERR_JSON;
+		}
+
+		if (items->Empty()) {
+			break;
+		}
+
+		offset += items->Size();
+
+		for (rapidjson::Value::ConstValueIterator item = items->Begin(); item != items->End(); ++item) {
+			const rapidjson::Value* track = member(*item, "track");
+
+			// Removed/unavailable entries and local files have no track or id
+			if (!track || !track->IsObject() || getString(*track, "id").empty()) {
+				continue;
+			}
+
+			std::string artistName;
+			const rapidjson::Value* artists = member(*track, "artists");
+			if (artists && artists->IsArray() && !artists->Empty()) {
+				artistName = getString((*artists)[0], "name");
+			}
+
+			std::string albumName;
+			const rapidjson::Value* album = member(*track, "album");
+			if (album) {
+				albumName = getString(*album, "name");
+			}
+
+			trackList.push_back(TRACK{
+				getString(*track, "id"),
+				artistName,
+				getString(*track, "name"),
+				getUint(*track, "duration_ms"),
+				albumName,
+				parseYear(getString(*item, "added_at")),
+				getUint(*track, "track_number"),
+				"unknown"
+			});
+		}
+	}
+
+	return STM_OK;
+}
+
+STM_ERROR spotify::setPrimaryDevice(const std::string& deviceName)
+{
+	std::vector<SDEVICE> devices;
+	const STM_ERROR err = getDeviceList(devices);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	if (devices.empty()) {
+		logger::error("Returned 0 physical devices");
+
+		return STM_ERR_NOT_FOUND;
+	}
+
+	for (std::vector<SDEVICE>::const_iterator i = devices.begin(); i != devices.end(); ++i) {
+		if (i->name == deviceName) {
+			primaryDeviceId = i->id;
+
+			return STM_OK;
+		}
+	}
+
+	logger::error("Failed to find device: ", deviceName);
+	logger::info("Available devices:");
+	for (std::vector<SDEVICE>::const_iterator i = devices.begin(); i != devices.end(); ++i) {
+		logger::print("    ", i->name, " (", i->type, ")");
+	}
+
+	return STM_ERR_NOT_FOUND;
 }

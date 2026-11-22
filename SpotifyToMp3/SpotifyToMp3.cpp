@@ -1,37 +1,41 @@
 // https://gist.github.com/eruffaldi/86755065f4c777f01f972abf51890a6e
 
-//#pragma comment(lib, "ws2_32.dll")
-
-#include <iostream>
-#include <Windows.h>
-#include <string>
-#include <signal.h> 
+#include <algorithm>
 #include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include <INIReader.h>
 
+#include "errors.h"
+#include "logger.h"
 #include "shared.h"
 #include "recordToMp3.h"
 #include "streamReader.h"
 #include "spotify.h"
 #include "progressBar.h"
 
-std::string configFilename = "..\\..\\config.ini";
+namespace {
 
-typedef enum {
+const std::string configFilename = "..\\..\\config.ini";
+
+enum class Mode {
 	// Use ini to configure a static playlist
-	STATIC,
+	Static,
 
 	// Interactively select a playlist
-	SEARCH,
+	Search,
 
 	// Specify a playlist ID
-	ID_ONLY
-} MODE;
+	IdOnly
+};
 
-typedef struct {
-	MODE mode;
+struct Config {
+	Mode mode = Mode::Search;
 
 	std::string clientId;
 	std::string clientSecret;
@@ -40,328 +44,376 @@ typedef struct {
 
 	std::string playlist;
 	std::string author;
-	unsigned int playlistOffset;
+	unsigned int playlistOffset = 0;
 
 	std::string defaultAudioDevice;
 
-	unsigned int accessTokenRefresh;
-} INICFG, * PINICFG;
+	unsigned int accessTokenRefresh = 0; // minutes
+};
 
-void signal_handler(int signal);
-void exitPaError(PaError err);
-int processIni(std::string filename, PINICFG* cfg);
-std::string getTotalPlaylistTime(const std::vector<spotify::TRACK> trackList);
-std::string getTrackLength(spotify::TRACK track);
-void displayTrackProgress(unsigned int ms, spotify *s);
-void searchConsole(std::string* playlistName, std::string* owner, spotify* s);
-void removeForbiddenChar(std::string* s);
-
-typedef enum {
-	RUN_MODE_PLAYLIST,
-	RUN_MODE_ARTIST,
-	RUN_MODE_SONG,
-
-} RUN_MODE;
-
-int main(int argc, char** argv)
+void sleepMs(unsigned int ms)
 {
-	int run_mode = RUN_MODE_PLAYLIST;
-	if (argc != 0) {
-		for (int i = 0; i < argc; i++) {
-			if (argv[i] == "--playlist") {
-				run_mode = RUN_MODE_PLAYLIST;
-			}
-			else if (argv[i] == "--song") {
-				run_mode = RUN_MODE_SONG;
-			}
-			else {
-				run_mode = RUN_MODE_PLAYLIST;
-			}
-		}	
-	}
-
-	// Catch SIGINT
-	typedef void (*SignalHandlerPointer)(int);
-	SignalHandlerPointer previousHandler;
-	previousHandler = signal(SIGABRT, signal_handler);
-
-	static_assert(sizeof(int) == 4, "lame support requires 32 bit");
-	PINICFG cfg = NULL;
-	std::cout << "[+] Parsing config: " + configFilename << std::endl;
-	if (processIni(configFilename, &cfg)) {
-		std::cout << "[!] Failed to parse config: " << configFilename << std::endl;
-		ExitProcess(1);
-	}
-
-	std::cout << "[+] Attempting authentication using refresh token" << std::endl;
-	spotify spot{cfg->clientId, cfg->clientSecret, cfg->refreshToken, cfg->accessTokenRefresh};
-	if (spot.startAccessTokenRefresh()) {
-		std::cout << "[!] Failed to obtain access token from refresh token" << std::endl;
-		ExitProcess(1);
-	}
-
-	std::string playlistName, owner;
-	std::string playlistId;
-	switch (cfg->mode) {
-	case (MODE::STATIC):
-		playlistName = cfg->playlist;
-		owner = cfg->author;
-
-		break;
-	case (MODE::SEARCH):
-		searchConsole(&playlistName, &owner, &spot);
-		std::cout << "[+] Selecting: " << playlistName << " by " << owner << std::endl;
-		break;
-
-	case (MODE::ID_ONLY):
-		std::cout << "-> Enter playlist ID: ";
-		std::getline(std::cin, playlistId);
-
-		break;
-	}
-
-	if (cfg->mode != MODE::ID_ONLY) {
-		if (spot.searchPlaylist(playlistName, owner)) {
-			std::cout << "[!] Failed to find playlist: " << playlistName << std::endl;
-			ExitProcess(0);
-		}
-	}
-
-	std::cout << "[+] Enumerating tracks for playlist: " + playlistName << std::endl;
-	const std::string activeId = (cfg->mode != MODE::ID_ONLY) ? spot.getTargetPlaylistId() : playlistId;
-	const spotify::PLAYLIST* playlistDetail = spot.getPlaylistDetails(activeId);
-	if (cfg->mode == MODE::ID_ONLY) {
-		playlistName = playlistDetail->playlistName;
-		owner = playlistDetail->owner;
-	}
-	if (spot.enumTracksPlaylist(activeId, playlistDetail->numOfTracks)) {
-		std::cout << "[!] Failed to enum playlist" << std::endl;
-		ExitProcess(0);
-	}
-
-	std::cout << "[+] Getting tracks for playlist: " + playlistName  + ", by author: " + owner << std::endl;
-	const std::vector<spotify::TRACK> &trackList = spot.getTrackList();
-
-	std::cout << "[+] Querying default device: " + cfg->defaultSpotifyDevice << std::endl;
-	if (spot.setPrimaryDevice(cfg->defaultSpotifyDevice)) {
-		ExitProcess(1);
-	}
-
-	assert(trackList.size() > 0);
-	assert(trackList.size() > cfg->playlistOffset);
-	std::cout << "[+] We have " + std::to_string(trackList.size()) + " tracks available" << std::endl;
-	if (cfg->playlistOffset > 0) {
-		std::cout << "[+] Playlist offset: " + std::to_string(cfg->playlistOffset) << std::endl;
-	}
-	
-	std::cout << "[+] Initializing PA for audio device: " + cfg->defaultAudioDevice << std::endl;
-	Sleep(1000);
-	Pa_Initialize();
-	std::cout << "[+] PortAudio successfully initialized" << std::endl;
-	Sleep(1000);
-
-	const std::string playlistDir = playlistName + " - " + owner;
-	shared::RemoveDirectoryRecursive(playlistDir);
-	std::cout << "[+] Creating directory: " << playlistDir;
-	shared::CreateDirectory2(playlistDir);
-
-	for (std::vector<spotify::TRACK>::const_iterator i = trackList.begin(); i != trackList.end(); i++) {
-		std::cout << i->artistName << " - " << i->trackName << " (" << i->album << ") " << std::endl;
-	}
-
-	std::cout << "[+] Total playlist play time: " << getTotalPlaylistTime(trackList) << std::endl;
-	Sleep(2000);
-
-	if (cfg->playlistOffset > trackList.size()) {
-		std::cout << "[!] Playlist offset cannot be greater than track count" << std::endl;
-		ExitProcess(1);
-	}
-
-	for (std::vector<spotify::TRACK>::const_iterator currTrack =
-		trackList.begin() + cfg->playlistOffset; currTrack != trackList.end(); currTrack++) {
-		std::cout << "[+] Track " + std::to_string(std::distance(trackList.begin(), currTrack)) + "/" +
-			std::to_string(trackList.size()) + " Title: " + currTrack->trackName + " Artist: " + currTrack->artistName +
-			" (" + currTrack->album + ")" << std::endl;
-		std::cout << "[+] Track Length: " << getTrackLength(*currTrack) << std::endl;
-
-		std::string filename = currTrack->artistName + " - " + currTrack->trackName;
-		removeForbiddenChar(&filename);
-		filename = ".\\" + playlistDir + "\\" + filename + ".mp3";
-		recordToMp3 currMp3(filename);
-		if (currMp3.selectPrimaryDevice(cfg->defaultAudioDevice)) {
-			std::cout << "[!] Failed to determine primary output device" << std::endl;
-			ExitProcess(1);
-		}
-		if (currMp3.openIntoStream()) {
-			std::cout << "[!] Failed to open PA stream" << std::endl;
-			ExitProcess(1);
-		}
-
-		if (spot.cmdResumePlaybackTrack(currTrack->id)) {
-			std::cout << "[!] Failed to resume playback" << std::endl;
-			ExitProcess(1);
-		}
-
-		std::thread disp(displayTrackProgress, currTrack->duration, &spot);
-		disp.join();
-
-		if (spot.cmdPausePlayback()) {
-			std::cout << "[!] Failed to pause playback" << std::endl;
-			ExitProcess(1);
-		}
-
-		if (currMp3.writeId3(currTrack->artistName, currTrack->trackName, currTrack->album, currTrack->year)) {
-			std::cout << "[!] Failed to write id3" << std::endl;
-			ExitProcess(1);
-		}
-
-		currMp3.closeStreamAndWrite();
-	}	
-
-	std::cout << "[+] All operations done, closing PA" << std::endl;
-	Pa_Terminate();
-	return 0;
+	std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
 
-static void removeForbiddenChar(std::string* s)
-{
-	std::string illegalChars = "\\/:?\"<>|";
-
-	for (char c : illegalChars) {
-		s->erase(std::remove(s->begin(), s->end(), c), s->end());
-	}
-	s = new std::string(illegalChars);
-}
-
-static void searchConsole(std::string* playlistName, std::string* owner, spotify *s)
-{
-	for (;;) {
-		std::cout << "-> Enter playlist search term: ";		
-		std::string term;
-		std::getline(std::cin, term);
-
-		Sleep(1000);
-		const std::vector<spotify::PLAYLIST>* playlists = s->returnAllPlaylists(term);
-		if (playlists->size() == 0) {
-			std::cout << "[!] No results" << std::endl;
-			continue;
-		}
-		std::cout << "[+] Results: " << std::endl;
-		for (std::vector<spotify::PLAYLIST>::const_iterator i = playlists->begin();
-			i != playlists->end(); i++) {
-
-			std::cout << "[" << std::to_string(std::distance(playlists->begin(), i) + 1) << "] " <<
-				i->playlistName << " by " << i->owner << std::endl;
-		}
-
-		std::cout << "-> Select playlist number (\"Q\" to search again)" << std::endl;
-		std::getline(std::cin, term);
-		if (term == "Q" || term == "q") {
-			continue;
-		}
-
-		const unsigned int userIndex = atoi(term.c_str());
-		if (userIndex > playlists->size()) {
-			std::cout << "[!] Invalid value" << std::endl;
-			continue;
-		}
-		
-		*playlistName = playlists->at(userIndex - 1).playlistName;
-		*owner = playlists->at(userIndex - 1).owner;
-		return;
-	}
-}
-
-static void displayTrackProgress(unsigned int ms, spotify *s)
-{
-	s->lockApi();
-	ProgressBar pb(ms / 1000, 40);
-	for (int i = 0; i < ms / 1000; i++) {
-		++pb;
-
-		pb.display();
-		Sleep(1000);
-	}
-	pb.done();
-	s->unlockApi();
-	return;
-}
-
-static std::string getTrackLength(spotify::TRACK track)
-{
-	std::chrono::milliseconds ms{ track.duration };
-	auto hours = std::chrono::duration_cast<std::chrono::hours>(ms);
-	auto minutes = std::chrono::duration_cast<std::chrono::minutes>(ms);
-	auto seconds = std::chrono::duration_cast<std::chrono::seconds>(ms);
-
-	return std::string(std::to_string(minutes.count()) + ":" + 
-		std::to_string(seconds.count() - (minutes.count() * 60)));
-}
-
-static std::string getTotalPlaylistTime(const std::vector<spotify::TRACK> trackList)
-{
-	unsigned int totalTimeMs = 0;
-	for (std::vector<spotify::TRACK>::const_iterator i = trackList.begin(); i != trackList.end(); i++) {
-		totalTimeMs += i->duration;
-	}
-
-	std::chrono::milliseconds ms{ totalTimeMs };
-	auto hours = std::chrono::duration_cast<std::chrono::hours>(ms);
-	auto minutes = std::chrono::duration_cast<std::chrono::minutes>(ms);
-	auto seconds = std::chrono::duration_cast<std::chrono::seconds>(ms);
-
-	return std::string(std::to_string(hours.count()) + "h " + 
-		std::to_string(minutes.count() - (hours.count() * 60)) + "m " + 
-		std::to_string(seconds.count() - (minutes.count() * 60)) + "s ");
-}
-
-static int processIni(std::string filename, PINICFG *cfg)
+STM_ERROR processIni(const std::string& filename, Config& cfg)
 {
 	INIReader reader(filename);
-
 	if (reader.ParseError() < 0) {
-		std::cout << "[!] Failed to load ini" << std::endl;
-		return -1;
-	}
+		logger::error("Failed to load ini");
 
-	*cfg = new INICFG;
+		return STM_ERR_CONFIG;
+	}
 
 	const std::string sec = "api";
 
 	const std::string m = reader.GetString(sec, "mode", "search");
 	if (m == "search") {
-		(*cfg)->mode = MODE::SEARCH;
-	} else if (m == "static") {
-		(*cfg)->mode = MODE::STATIC;
-	} else if (m == "id") {
-		(*cfg)->mode = MODE::ID_ONLY;
+		cfg.mode = Mode::Search;
+	}
+	else if (m == "static") {
+		cfg.mode = Mode::Static;
+	}
+	else if (m == "id") {
+		cfg.mode = Mode::IdOnly;
 	}
 	else {
-		std::cout << "[!] Unknown mode: " + m << std::endl;
-		return -1;
+		logger::error("Unknown mode: ", m);
+
+		return STM_ERR_CONFIG;
 	}
 
-	(*cfg)->clientId = reader.Get(sec, "clientId", "unknown");
-	(*cfg)->clientSecret = reader.Get(sec, "clientSecret", "unknown");
-	(*cfg)->refreshToken = reader.Get(sec, "refreshToken", "unknown");
-	(*cfg)->defaultSpotifyDevice = reader.Get(sec, "defaultSpotifyDevice", "unknown");
-	(*cfg)->playlist = reader.Get(sec, "playlistSearch", "unknown");
-	(*cfg)->author = reader.Get(sec, "playlistAuthor", "unknown");
-	(*cfg)->defaultAudioDevice = reader.Get(sec, "defaultAudioDevice", "unknown");
-	(*cfg)->playlistOffset = reader.GetInteger(sec, "playlistTrackOffset", 0);
-	(*cfg)->accessTokenRefresh = reader.GetInteger(sec, "accessTokenRefresh", 0);
+	cfg.clientId = reader.Get(sec, "clientId", "unknown");
+	cfg.clientSecret = reader.Get(sec, "clientSecret", "unknown");
+	cfg.refreshToken = reader.Get(sec, "refreshToken", "unknown");
+	cfg.defaultSpotifyDevice = reader.Get(sec, "defaultSpotifyDevice", "unknown");
+	cfg.playlist = reader.Get(sec, "playlistSearch", "unknown");
+	cfg.author = reader.Get(sec, "playlistAuthor", "unknown");
+	cfg.defaultAudioDevice = reader.Get(sec, "defaultAudioDevice", "unknown");
+	cfg.playlistOffset = static_cast<unsigned int>(std::max(0L, reader.GetInteger(sec, "playlistTrackOffset", 0)));
+	cfg.accessTokenRefresh = static_cast<unsigned int>(std::max(0L, reader.GetInteger(sec, "accessTokenRefresh", 0)));
+
+	return STM_OK;
+}
+
+std::string pad2(long long v)
+{
+	return (v < 10 ? "0" : "") + std::to_string(v);
+}
+
+// "m:ss"
+std::string formatTrackLength(unsigned int durationMs)
+{
+	const long long totalSeconds = durationMs / 1000;
+
+	return std::to_string(totalSeconds / 60) + ":" + pad2(totalSeconds % 60);
+}
+
+// "Hh Mm Ss"
+std::string formatTotalTime(const std::vector<spotify::TRACK>& trackList)
+{
+	unsigned long long totalMs = 0;
+	for (std::vector<spotify::TRACK>::const_iterator i = trackList.begin(); i != trackList.end(); ++i) {
+		totalMs += i->duration;
+	}
+
+	const unsigned long long totalSeconds = totalMs / 1000;
+
+	return std::to_string(totalSeconds / 3600) + "h " +
+		std::to_string((totalSeconds / 60) % 60) + "m " +
+		std::to_string(totalSeconds % 60) + "s";
+}
+
+// Interactively search for a playlist and store the selection in `out`.
+// Returns STM_ERR_INPUT if the console input is closed.
+STM_ERROR searchConsole(spotify& s, spotify::PLAYLIST& out)
+{
+	for (;;) {
+		logger::prompt("Enter playlist search term: ");
+		std::string term;
+		if (!std::getline(std::cin, term)) {
+			return STM_ERR_INPUT;
+		}
+
+		std::vector<spotify::PLAYLIST> playlists;
+		if (s.returnAllPlaylists(term, playlists) != STM_OK) {
+			logger::error("Search failed");
+			continue;
+		}
+
+		if (playlists.empty()) {
+			logger::error("No results");
+			continue;
+		}
+
+		logger::info("Results: ");
+		for (size_t i = 0; i < playlists.size(); i++) {
+			logger::print("[", i + 1, "] ", playlists[i].playlistName, " by ", playlists[i].owner);
+		}
+
+		logger::prompt("Select playlist number (\"Q\" to search again): ");
+		if (!std::getline(std::cin, term)) {
+			return STM_ERR_INPUT;
+		}
+
+		if (term == "Q" || term == "q") {
+			continue;
+		}
+
+		const unsigned long userIndex = std::strtoul(term.c_str(), nullptr, 10);
+		if (userIndex < 1 || userIndex > playlists.size()) {
+			logger::error("Invalid value");
+			continue;
+		}
+
+		out = playlists[userIndex - 1];
+
+		return STM_OK;
+	}
+}
+
+// Block for the duration of the track while displaying progress.
+// API calls (including token refresh) are held off until the track finishes.
+void displayTrackProgress(unsigned int durationMs, spotify& s)
+{
+	const std::unique_lock<std::mutex> apiLock = s.holdApi();
+
+	const unsigned int seconds = durationMs / 1000;
+	ProgressBar pb(seconds, 40);
+	for (unsigned int i = 0; i < seconds; i++) {
+		++pb;
+		pb.display();
+		sleepMs(1000);
+	}
+
+	sleepMs(durationMs % 1000);
+	pb.done();
+}
+
+STM_ERROR recordTrack(spotify& spot, const spotify::TRACK& track, const std::filesystem::path& playlistDir, PaDeviceIndex audioDevice)
+{
+	const std::filesystem::path file = playlistDir /
+		(shared::sanitizeFilename(track.artistName + " - " + track.trackName) + ".mp3");
+
+	recordToMp3 mp3(file.string(), audioDevice, Id3Tags{ track.artistName, track.trackName, track.album, track.year });
+	STM_ERROR err = mp3.start();
+	if (err != STM_OK) {
+		logger::error("Failed to start recording: ", file.string());
+
+		return err;
+	}
+
+	err = spot.cmdResumePlaybackTrack(track.id);
+	if (err != STM_OK) {
+		logger::error("Failed to resume playback");
+
+		return err;
+	}
+
+	displayTrackProgress(track.duration, spot);
+
+	err = spot.cmdPausePlayback();
+	if (err != STM_OK) {
+		logger::error("Failed to pause playback");
+
+		return err;
+	}
+
+	logger::info("Gracefully closing current stream");
+	mp3.close();
+
+	return STM_OK;
+}
+
+void signalHandler(int /*signal*/)
+{
+	logger::info("Caught exit signal");
+	std::_Exit(0);
+}
+
+STM_ERROR run()
+{
+	logger::info("Parsing config: ", configFilename);
+	Config cfg;
+	STM_ERROR err = processIni(configFilename, cfg);
+	if (err != STM_OK) {
+		logger::error("Failed to parse config: ", configFilename);
+
+		return err;
+	}
+
+	logger::info("Attempting authentication using refresh token");
+	spotify spot{ cfg.clientId, cfg.clientSecret, cfg.refreshToken, cfg.accessTokenRefresh };
+	err = spot.startAccessTokenRefresh();
+	if (err != STM_OK) {
+		logger::error("Failed to obtain access token from refresh token");
+
+		return err;
+	}
+
+	std::string playlistName, owner, playlistId;
+	switch (cfg.mode) {
+	case Mode::Static:
+		playlistName = cfg.playlist;
+		owner = cfg.author;
+		break;
+
+	case Mode::Search: {
+		spotify::PLAYLIST selected;
+		err = searchConsole(spot, selected);
+		if (err != STM_OK) {
+			return err;
+		}
+
+		playlistName = selected.playlistName;
+		owner = selected.owner;
+		logger::info("Selecting: ", playlistName, " by ", owner);
+		break;
+	}
+
+	case Mode::IdOnly:
+		logger::prompt("Enter playlist ID: ");
+		if (!std::getline(std::cin, playlistId)) {
+			return STM_ERR_INPUT;
+		}
+
+		break;
+	}
+
+	if (cfg.mode != Mode::IdOnly) {
+		err = spot.searchPlaylist(playlistName, owner);
+		if (err != STM_OK) {
+			logger::error("Failed to find playlist: ", playlistName);
+
+			return err;
+		}
+
+		playlistId = spot.getTargetPlaylistId();
+	}
+
+	logger::info("Enumerating tracks for playlist: ", playlistName);
+	spotify::PLAYLIST playlistDetail;
+	err = spot.getPlaylistDetails(playlistId, playlistDetail);
+	if (err != STM_OK) {
+		logger::error("Failed to get playlist details for ID: ", playlistId);
+
+		return err;
+	}
+
+	if (cfg.mode == Mode::IdOnly) {
+		playlistName = playlistDetail.playlistName;
+		owner = playlistDetail.owner;
+	}
+
+	err = spot.enumTracksPlaylist(playlistId, playlistDetail.numOfTracks);
+	if (err != STM_OK) {
+		logger::error("Failed to enum playlist");
+
+		return err;
+	}
+
+	logger::info("Getting tracks for playlist: ", playlistName, ", by author: ", owner);
+	const std::vector<spotify::TRACK>& trackList = spot.getTrackList();
+
+	logger::info("Querying default device: ", cfg.defaultSpotifyDevice);
+	err = spot.setPrimaryDevice(cfg.defaultSpotifyDevice);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	if (trackList.empty()) {
+		logger::error("Playlist has no playable tracks");
+
+		return STM_ERR_NOT_FOUND;
+	}
+
+	if (cfg.playlistOffset >= trackList.size()) {
+		logger::error("Playlist offset must be less than the track count");
+
+		return STM_ERR_CONFIG;
+	}
+
+	logger::info("We have ", trackList.size(), " tracks available");
+	if (cfg.playlistOffset > 0) {
+		logger::info("Playlist offset: ", cfg.playlistOffset);
+	}
+
+	logger::info("Initializing PA for audio device: ", cfg.defaultAudioDevice);
+	streamReader portAudio;
+	err = portAudio.init();
+	if (err != STM_OK) {
+		return err;
+	}
+
+	logger::info("PortAudio successfully initialized");
+
+	PaDeviceIndex audioDevice = paNoDevice;
+	err = portAudio.findDevice(cfg.defaultAudioDevice, audioDevice);
+	if (err != STM_OK) {
+		logger::error("Failed to find audio device: ", cfg.defaultAudioDevice);
+
+		return err;
+	}
+
+	const PaDeviceInfo* audioInfo = Pa_GetDeviceInfo(audioDevice);
+	logger::info("Using device: ", audioInfo->name);
+	logger::info("Default device sample rate: ", audioInfo->defaultSampleRate);
+
+	const std::filesystem::path playlistDir = shared::sanitizeFilename(playlistName + " - " + owner);
+
+	// Only start from scratch when not resuming from an offset
+	if (cfg.playlistOffset == 0) {
+		shared::removeDirectoryRecursive(playlistDir.string());
+	}
+
+	logger::info("Creating directory: ", playlistDir.string());
+	err = shared::createDirectory(playlistDir.string());
+	if (err != STM_OK) {
+		logger::error("Failed to create directory: ", playlistDir.string());
+
+		return err;
+	}
+
+	for (std::vector<spotify::TRACK>::const_iterator i = trackList.begin(); i != trackList.end(); ++i) {
+		logger::print(i->artistName, " - ", i->trackName, " (", i->album, ") ");
+	}
+
+	logger::info("Total playlist play time: ", formatTotalTime(trackList));
+	sleepMs(2000);
+
+	for (size_t i = cfg.playlistOffset; i < trackList.size(); i++) {
+		const spotify::TRACK& track = trackList[i];
+		logger::info("Track ", i, "/", trackList.size(), " Title: ", track.trackName,
+			" Artist: ", track.artistName, " (", track.album, ")");
+		logger::info("Track Length: ", formatTrackLength(track.duration));
+
+		// Give the audio device / Spotify client time to settle between tracks
+		sleepMs(3000);
+
+		err = recordTrack(spot, track, playlistDir, audioDevice);
+		if (err != STM_OK) {
+			return err;
+		}
+	}
+
+	logger::info("All operations done, closing PA");
+
+	return STM_OK;
+}
+
+}
+
+int main()
+{
+	std::signal(SIGINT, signalHandler);
+	std::signal(SIGABRT, signalHandler);
+
+	const STM_ERROR err = run();
+	if (err != STM_OK) {
+		logger::error("Exiting with error: ", stmErrorString(err), " (", static_cast<int>(err), ")");
+
+		return 1;
+	}
 
 	return 0;
 }
-
-void signal_handler(int signal)
-{
-	switch (signal)
-	{
-	case SIGINT:
-	default:
-		std::cout << "[+] Caught exit signal" << std::endl;
-		ExitProcess(0);
-	}
-}
-

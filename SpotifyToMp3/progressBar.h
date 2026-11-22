@@ -1,10 +1,10 @@
 // https://github.com/prakhar1989/progress-cpp
-
-#ifndef PROGRESSBAR_PROGRESSBAR_HPP
-#define PROGRESSBAR_PROGRESSBAR_HPP
+#pragma once
 
 #include <chrono>
-#include <iostream>
+#include <string>
+
+#include "logger.h"
 
 class ProgressBar {
 private:
@@ -22,33 +22,39 @@ public:
 
 	ProgressBar(unsigned int total, unsigned int width) : total_ticks{ total }, bar_width{ width } {}
 
-	unsigned int operator++() { return ++ticks; }
+	unsigned int operator++()
+	{
+		return ++ticks;
+	}
 
 	void display() const
 	{
-		float progress = (float)ticks / total_ticks;
-		int pos = (int)(bar_width * progress);
+		const float progress = total_ticks ? static_cast<float>(ticks) / total_ticks : 1.0f;
+		const unsigned int pos = static_cast<unsigned int>(bar_width * progress);
 
-		std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
-		auto time_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time).count();
+		const std::chrono::milliseconds::rep elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now() - start_time).count();
 
-		std::cout << "[";
-
+		std::string bar;
+		bar.reserve(bar_width);
 		for (unsigned int i = 0; i < bar_width; ++i) {
-			if (i < pos) std::cout << complete_char;
-			else if (i == pos) std::cout << ">";
-			else std::cout << incomplete_char;
+			if (i < pos) {
+				bar += complete_char;
+			}
+			else if (i == pos) {
+				bar += '>';
+			}
+			else {
+				bar += incomplete_char;
+			}
 		}
-		std::cout << "] " << int(progress * 100.0) << "% "
-			<< float(time_elapsed) / 1000.0 << "s\r";
-		std::cout.flush();
+
+		logger::raw("[", bar, "] ", static_cast<int>(progress * 100.0f), "% ", elapsedMs / 1000.0, "s\r");
 	}
 
 	void done() const
 	{
 		display();
-		std::cout << std::endl;
+		logger::raw("\n");
 	}
 };
-
-#endif //PROGRESSBAR_PROGRESSBAR_HPP#pragma once

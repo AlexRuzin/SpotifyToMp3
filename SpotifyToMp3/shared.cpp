@@ -1,44 +1,46 @@
-#include <iostream>
-#include <filesystem>
-#include <string>
-#include <codecvt>
-
 #include "shared.h"
 
-#ifndef _SILENCE_CXX17_CODECVT_HEADER_DEPRECATION_WARNING
-#define _SILENCE_CXX17_CODECVT_HEADER_DEPRECATION_WARNING
-#endif //_SILENCE_CXX17_CODECVT_HEADER_DEPRECATION_WARNING
+#include <algorithm>
+#include <filesystem>
+#include <system_error>
 
-using namespace shared;
+namespace fs = std::filesystem;
 
-bool shared::RemoveDirectoryRecursive(const std::string &dir)
+STM_ERROR shared::removeDirectoryRecursive(const std::string& dir)
 {
-    if (!std::filesystem::exists(dir)) {
-        return false;
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) {
+        return STM_ERR_NOT_FOUND;
     }
 
-    if (!std::filesystem::is_directory(dir)) {
-        return false;
-    }
+    fs::remove_all(dir, ec);
 
-    std::filesystem::remove_all(dir);
-
-    return true;
+    return ec ? STM_ERR_IO : STM_OK;
 }
 
-bool shared::CreateDirectory2(const std::string &dir)
+STM_ERROR shared::createDirectory(const std::string& dir)
 {
-    if (std::filesystem::exists(dir)) {
-        return false;
+    std::error_code ec;
+    if (fs::is_directory(dir, ec)) {
+        return STM_OK;
     }
 
-    return std::filesystem::create_directory(dir);
+    if (fs::exists(dir, ec)) {
+        return STM_ERR_IO;
+    }
+
+    fs::create_directory(dir, ec);
+
+    return ec ? STM_ERR_IO : STM_OK;
 }
 
-std::string shared::ws2s(const std::wstring& wstr)
+std::string shared::sanitizeFilename(std::string name)
 {
-    using convert_typeX = std::codecvt_utf8<wchar_t>;
-    std::wstring_convert<convert_typeX, wchar_t> converterX;
+    static const std::string illegalChars = "\\/:*?\"<>|";
 
-    return converterX.to_bytes(wstr);
+    name.erase(std::remove_if(name.begin(), name.end(),
+        [](char c) { return illegalChars.find(c) != std::string::npos; }),
+        name.end());
+
+    return name;
 }
