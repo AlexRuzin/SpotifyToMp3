@@ -62,11 +62,16 @@ flacCompression=5
 # FLAC bit depth: 16 or 24 (default)
 flacBitDepth=24
 
-# Folder for the playlist folders (created if missing). Empty = the folder you start the app from
-outputDirectory=
+# Folder for the playlist folders (created if missing). A relative path is relative to the folder
+# holding config.ini; an absolute path such as D:\Music\Spotify is used as-is. Default ./playlists
+outputDirectory=./playlists
 
-# Delete the playlist's folder (and any earlier recordings in it) before recording from track 0.
-# Set to false to keep existing files; same-named tracks are still overwritten. Default true
+# Continue an interrupted playlist: if the playlist folder already has finished tracks, start after
+# the last one instead of starting over (playlistTrackOffset > 0 overrides this). Default true
+resume=true
+
+# Delete the playlist's folder (and any earlier recordings in it) before recording from track 0,
+# when there is nothing to resume. Set to false to keep existing files; same-named tracks are still overwritten. Default true
 cleanPlaylistFolder=true
 
 # Pause before each track in milliseconds, so the audio device and Spotify settle (0-60000, default 3000)

@@ -344,3 +344,6 @@ ASALocalRun/
 healthchecksdb
 
 *.mp3
+
+# Recorded playlists (default outputDirectory in config.ini)
+/playlists/

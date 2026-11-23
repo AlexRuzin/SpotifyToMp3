@@ -6,6 +6,13 @@ This application will allow you to search for playlists, enumerate the tracks, a
 
 Make sure to set ```defaultSpotifyDevice```. It's recommended to use something like VB-Audio Cable to route audio signals from Spotify directly into the SpotifyToMp3.
 
+### Stopping and resuming
+Press **Ctrl+C** to stop. During a recording, the app pauses Spotify, deletes the unfinished track and exits; only fully recorded tracks stay in the playlist folder. Press Ctrl+C a second time to quit immediately instead.
+
+Each track is recorded to ```<name>.mp3.part``` (or ```.flac.part```) and only renamed to its real name once it is finished, so a file with the normal extension is always a complete track, even after a crash. Leftover ```.part``` files are deleted on the next run.
+
+To continue, just run the app again with the same playlist. With ```resume=true``` (the default) it finds the last finished track in the playlist folder and starts with the one after it. When every track is already there, it says so and exits. Resume only looks for files in the current ```outputFormat```, and ```playlistTrackOffset``` above 0 overrides it.
+
 ### Choosing devices
 Two different devices are involved:
 
@@ -157,11 +164,16 @@ flacCompression=5
 # FLAC bit depth: 16 or 24 (default)
 flacBitDepth=24
 
-# Folder for the playlist folders (created if missing). Empty = the folder you start the app from
-outputDirectory=
+# Folder for the playlist folders (created if missing). A relative path is relative to the folder
+# holding config.ini; an absolute path such as D:\Music\Spotify is used as-is. Default ./playlists
+outputDirectory=./playlists
 
-# Delete the playlist's folder (and any earlier recordings in it) before recording from track 0.
-# Set to false to keep existing files; same-named tracks are still overwritten. Default true
+# Continue an interrupted playlist: if the playlist folder already has finished tracks, start after
+# the last one instead of starting over (playlistTrackOffset > 0 overrides this). Default true
+resume=true
+
+# Delete the playlist's folder (and any earlier recordings in it) before recording from track 0,
+# when there is nothing to resume. Set to false to keep existing files; same-named tracks are still overwritten. Default true
 cleanPlaylistFolder=true
 
 # Pause before each track in milliseconds, so the audio device and Spotify settle (0-60000, default 3000)

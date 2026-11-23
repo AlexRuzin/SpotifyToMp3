@@ -4,8 +4,6 @@
 
 #include "errors.h"
 
-// Startup parameters. Every option is listed in one table in commandLine.cpp, which drives both
-// parsing and the --help text; to add an option, add a Command value and a row to that table.
 class commandLine
 {
 public:
@@ -17,10 +15,6 @@ public:
 	};
 
 	commandLine();
-
-	// Parse the program arguments (argv[0] is the program itself and is skipped).
-	// --help wins over any other option. Returns STM_ERR_INVALID_ARG for an unknown option or
-	// for two different commands, after logging which argument was wrong.
 	STM_ERROR parse(int argc, const char* const* argv);
 
 	Command getCommand() const;

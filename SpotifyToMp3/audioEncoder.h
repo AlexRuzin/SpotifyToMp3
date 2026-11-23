@@ -35,13 +35,6 @@ struct EncoderSettings {
 	unsigned int flacBitsPerSample = 24;	// 16 or 24
 };
 
-// Base class for output encoders.
-//
-// Samples arrive as non-interleaved, full-scale 32-bit PCM (PortAudio paInt32 | paNonInterleaved):
-// planes[c][i] is sample i of channel c, for c < AudioFormat::channels.
-//
-// To add a format: derive from this class, then add it to OutputFormat, parseOutputFormat(),
-// outputFormatExtension() and createEncoder() in audioEncoder.cpp.
 class audioEncoder
 {
 public:

@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <csignal>
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
@@ -22,6 +21,7 @@
 #include "commandLine.h"
 #include "console.h"
 #include "errors.h"
+#include "interrupt.h"
 #include "logger.h"
 #include "oauthLogin.h"
 #include "shared.h"
@@ -34,6 +34,9 @@
 namespace {
 
 const std::string configFilename = "config.ini";
+
+// Default for outputDirectory=, relative to config.ini's folder
+const char* const defaultOutputDirectory = "./playlists";
 
 enum class Mode {
 	// Use ini to configure a static playlist
@@ -86,8 +89,11 @@ struct Config {
 	OutputFormat outputFormat = OutputFormat::Mp3;
 	EncoderSettings encoderSettings;
 
-	// Where playlist folders are created; empty means the current directory
+	// Where playlist folders are created. A relative path is relative to the folder holding config.ini
 	std::filesystem::path outputDirectory;
+
+	// Continue an interrupted playlist after its last finished track, instead of starting over
+	bool resume = true;
 
 	// Delete the playlist folder before recording from the first track
 	bool cleanPlaylistFolder = true;
@@ -171,7 +177,6 @@ STM_ERROR readInt(const INIReader& reader, const std::string& sec, const char* k
 	return STM_OK;
 }
 
-// Read a true/false setting (true/false, yes/no, on/off, 1/0). A missing key gives `def`.
 STM_ERROR readBool(const INIReader& reader, const std::string& sec, const char* key, bool def, bool& out)
 {
 	std::string text = reader.GetString(sec, key, "");
@@ -202,7 +207,6 @@ STM_ERROR readBool(const INIReader& reader, const std::string& sec, const char* 
 	return STM_ERR_CONFIG;
 }
 
-// LAME's constant bitrates for MPEG-1 (32 kHz and up)
 bool isValidMp3Bitrate(long kbps)
 {
 	static const long valid[] = { 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320 };
@@ -240,8 +244,6 @@ STM_ERROR parseLogLevel(const std::string& name, logger::Level& out)
 
 STM_ERROR processIni(const std::filesystem::path& filename, Config& cfg)
 {
-	// Read the file ourselves: INIReader(std::string) opens it with the ANSI code page,
-	// which fails for paths with characters outside it
 	std::string content;
 	{
 		std::ifstream in(filename, std::ios::binary);
@@ -371,8 +373,24 @@ STM_ERROR processIni(const std::filesystem::path& filename, Config& cfg)
 
 	cfg.encoderSettings.flacBitsPerSample = static_cast<unsigned int>(value);
 
-	// UTF-8 in the ini, so folder names in any language work
-	cfg.outputDirectory = shared::utf8ToPath(reader.GetString(sec, "outputDirectory", ""));
+	// UTF-8 in the ini, so folder names in any language work. Relative paths are resolved against
+	// config.ini's folder rather than the working directory, which changes with how the app is started
+	std::string outputDir = reader.GetString(sec, "outputDirectory", defaultOutputDirectory);
+	if (outputDir.empty()) {
+		outputDir = defaultOutputDirectory;
+	}
+
+	cfg.outputDirectory = shared::utf8ToPath(outputDir);
+	if (cfg.outputDirectory.is_relative()) {
+		cfg.outputDirectory = filename.parent_path() / cfg.outputDirectory;
+	}
+
+	cfg.outputDirectory = cfg.outputDirectory.lexically_normal();
+
+	err = readBool(reader, sec, "resume", true, cfg.resume);
+	if (err != STM_OK) {
+		return err;
+	}
 
 	err = readBool(reader, sec, "cleanPlaylistFolder", true, cfg.cleanPlaylistFolder);
 	if (err != STM_OK) {
@@ -453,7 +471,6 @@ STM_ERROR loadRefreshToken(const Config& cfg, const std::filesystem::path& confi
 	return STM_OK;
 }
 
-// Persist every new refresh token (first login, re-login, or rotation during a refresh)
 void setTokenSaver(spotify& spot, const Config& cfg, const std::filesystem::path& configPath)
 {
 	if (cfg.tokenStorage == TokenStorage::CredentialManager) {
@@ -476,7 +493,6 @@ void setTokenSaver(spotify& spot, const Config& cfg, const std::filesystem::path
 	}
 }
 
-// Log in through the browser. The new refresh token is saved to the config by the spotify callback.
 STM_ERROR browserLogin(spotify& spot, const Config& cfg)
 {
 	std::string code;
@@ -529,8 +545,6 @@ std::string formatTotalTime(const std::vector<spotify::TRACK>& trackList)
 		std::to_string(totalSeconds % 60) + "s";
 }
 
-// Interactively search for a playlist and store the selection in `out`.
-// Returns STM_ERR_INPUT if the console input is closed.
 STM_ERROR searchConsole(spotify& s, spotify::PLAYLIST& out)
 {
 	for (;;) {
@@ -579,9 +593,24 @@ STM_ERROR searchConsole(spotify& s, spotify::PLAYLIST& out)
 	}
 }
 
-// Block for the duration of the track while displaying progress.
-// API calls (including token refresh) are held off until the track finishes.
-void displayTrackProgress(unsigned int durationMs, spotify& s)
+bool sleepUnlessInterrupted(unsigned int ms)
+{
+	const unsigned int slice = 100;
+	unsigned int slept = 0;
+	while (slept < ms) {
+		if (interrupt::requested()) {
+			return false;
+		}
+
+		const unsigned int step = std::min(slice, ms - slept);
+		sleepMs(step);
+		slept += step;
+	}
+
+	return !interrupt::requested();
+}
+
+bool displayTrackProgress(unsigned int durationMs, spotify& s)
 {
 	const std::unique_lock<std::mutex> apiLock = s.holdApi();
 
@@ -590,25 +619,96 @@ void displayTrackProgress(unsigned int durationMs, spotify& s)
 	for (unsigned int i = 0; i < seconds; i++) {
 		++pb;
 		pb.display();
-		sleepMs(1000);
+		if (!sleepUnlessInterrupted(1000)) {
+			logger::raw("\n");
+
+			return false;
+		}
 	}
 
-	sleepMs(durationMs % 1000);
+	if (!sleepUnlessInterrupted(durationMs % 1000)) {
+		logger::raw("\n");
+
+		return false;
+	}
+
 	pb.done();
+
+	return true;
+}
+
+const char* const partialSuffix = ".part";
+
+// The finished file for a track: "<artist> - <title>.<ext>" in the playlist folder
+std::filesystem::path trackFilePath(const std::filesystem::path& playlistDir, const spotify::TRACK& track, OutputFormat format)
+{
+	return playlistDir /
+		shared::utf8ToPath(shared::sanitizeFilename(track.artistName + " - " + track.trackName) + outputFormatExtension(format));
+}
+
+std::filesystem::path partialPath(const std::filesystem::path& file)
+{
+	std::filesystem::path part = file;
+	part += partialSuffix;
+
+	return part;
+}
+
+void deletePartialFile(const std::filesystem::path& part)
+{
+	std::error_code ec;
+	if (std::filesystem::remove(part, ec)) {
+		logger::info("Deleted partial recording: ", shared::pathToUtf8(part));
+	}
+	else if (ec) {
+		logger::warn("Could not delete partial recording ", shared::pathToUtf8(part), ": ", ec.message());
+	}
+}
+
+void removeLeftoverPartials(const std::filesystem::path& dir)
+{
+	std::vector<std::filesystem::path> leftovers;
+	std::error_code ec;
+	std::filesystem::directory_iterator it(dir, ec);
+	const std::filesystem::directory_iterator end;
+	while (!ec && it != end) {
+		if (it->path().extension() == partialSuffix) {
+			leftovers.push_back(it->path());
+		}
+
+		it.increment(ec);
+	}
+
+	for (std::vector<std::filesystem::path>::const_iterator i = leftovers.begin(); i != leftovers.end(); ++i) {
+		deletePartialFile(*i);
+	}
+}
+
+size_t findResumeIndex(const std::filesystem::path& dir, const std::vector<spotify::TRACK>& tracks, OutputFormat format)
+{
+	for (size_t i = tracks.size(); i > 0; i--) {
+		std::error_code ec;
+		if (std::filesystem::is_regular_file(trackFilePath(dir, tracks[i - 1], format), ec)) {
+			return i;
+		}
+	}
+
+	return 0;
 }
 
 STM_ERROR recordTrack(spotify& spot, const spotify::TRACK& track, const std::filesystem::path& playlistDir,
 	PaDeviceIndex audioDevice, const Config& cfg)
 {
-	const std::filesystem::path file = playlistDir /
-		shared::utf8ToPath(shared::sanitizeFilename(track.artistName + " - " + track.trackName) +
-			outputFormatExtension(cfg.outputFormat));
+	const std::filesystem::path file = trackFilePath(playlistDir, track, cfg.outputFormat);
+	const std::filesystem::path part = partialPath(file);
+	const interrupt::deferGuard defer;
 
-	audioRecorder recorder(file, audioDevice, TrackTags{ track.artistName, track.trackName, track.album, track.year },
+	audioRecorder recorder(part, audioDevice, TrackTags{ track.artistName, track.trackName, track.album, track.year },
 		cfg.outputFormat, cfg.encoderSettings);
 	STM_ERROR err = recorder.start();
 	if (err != STM_OK) {
 		logger::error("Failed to start recording: ", shared::pathToUtf8(file));
+		deletePartialFile(part);
 
 		return err;
 	}
@@ -616,38 +716,44 @@ STM_ERROR recordTrack(spotify& spot, const spotify::TRACK& track, const std::fil
 	err = spot.cmdResumePlaybackTrack(track.id);
 	if (err != STM_OK) {
 		logger::error("Failed to resume playback");
+		recorder.close();
+		deletePartialFile(part);
 
 		return err;
 	}
 
-	displayTrackProgress(track.duration, spot);
-
-	err = spot.cmdPausePlayback();
-	if (err != STM_OK) {
+	const bool completed = displayTrackProgress(track.duration, spot);
+	const STM_ERROR pauseErr = spot.cmdPausePlayback();
+	if (pauseErr != STM_OK) {
 		logger::error("Failed to pause playback");
-
-		return err;
 	}
 
-	logger::info("Gracefully closing current stream");
+	logger::info(completed ? "Gracefully closing current stream" : "Stopping the recording");
 	err = recorder.close();
+	if (!completed) {
+		deletePartialFile(part);
+
+		return STM_ERR_INTERRUPTED;
+	}
+
 	if (err != STM_OK) {
 		logger::error("Failed to finalize: ", shared::pathToUtf8(file));
+		deletePartialFile(part);
 
 		return err;
 	}
 
-	return STM_OK;
+	std::error_code ec;
+	std::filesystem::rename(part, file, ec);
+	if (ec) {
+		logger::error("Failed to rename ", shared::pathToUtf8(part), " to ", shared::pathToUtf8(file), ": ", ec.message());
+
+		return STM_ERR_IO;
+	}
+
+	return pauseErr;
 }
 
-void signalHandler(int /*signal*/)
-{
-	logger::info("Caught exit signal");
-	console::restore();
-	std::_Exit(0);
-}
-
-// Find and parse config.ini, and apply its logging settings
 STM_ERROR loadConfig(std::filesystem::path& configPath, Config& cfg)
 {
 	STM_ERROR err = findConfigFile(configPath);
@@ -669,7 +775,6 @@ STM_ERROR loadConfig(std::filesystem::path& configPath, Config& cfg)
 	return STM_OK;
 }
 
-// Check the Spotify app settings and find the saved refresh token (empty if there is none)
 STM_ERROR prepareSpotifyLogin(const Config& cfg, const std::filesystem::path& configPath, std::string& savedRefreshToken)
 {
 	if (!oauth::isValueSet(cfg.clientId) || !oauth::isValueSet(cfg.clientSecret)) {
@@ -681,8 +786,6 @@ STM_ERROR prepareSpotifyLogin(const Config& cfg, const std::filesystem::path& co
 	return loadRefreshToken(cfg, configPath, savedRefreshToken);
 }
 
-// Get an access token: from the saved refresh token, or through the browser login if there is none
-// or Spotify rejects it. Starts the background refresh.
 STM_ERROR authenticate(spotify& spot, const Config& cfg, const std::filesystem::path& configPath, bool haveRefreshToken)
 {
 	setTokenSaver(spot, cfg, configPath);
@@ -717,7 +820,6 @@ STM_ERROR authenticate(spotify& spot, const Config& cfg, const std::filesystem::
 	return STM_OK;
 }
 
-// Print the input devices PortAudio can record from, marking the one defaultAudioDevice selects
 STM_ERROR printAudioDevices(const Config& cfg)
 {
 	streamReader portAudio;
@@ -754,7 +856,6 @@ STM_ERROR printAudioDevices(const Config& cfg)
 	return STM_OK;
 }
 
-// Print the Spotify Connect devices that are online, marking the one defaultSpotifyDevice selects
 STM_ERROR printSpotifyDevices(const Config& cfg, const std::filesystem::path& configPath)
 {
 	std::string savedRefreshToken;
@@ -798,7 +899,6 @@ STM_ERROR printSpotifyDevices(const Config& cfg, const std::filesystem::path& co
 	return STM_OK;
 }
 
-// --list-devices: show the values defaultAudioDevice and defaultSpotifyDevice can take
 STM_ERROR listDevices()
 {
 	std::filesystem::path configPath;
@@ -808,7 +908,6 @@ STM_ERROR listDevices()
 		return err;
 	}
 
-	// Audio devices first: they need no login, so they show up even if Spotify fails
 	err = printAudioDevices(cfg);
 	if (err != STM_OK) {
 		return err;
@@ -951,8 +1050,25 @@ STM_ERROR run()
 	const std::filesystem::path playlistDir = cfg.outputDirectory /
 		shared::utf8ToPath(shared::sanitizeFilename(playlistName + " - " + owner));
 
-	// Only start from scratch when not resuming from an offset
-	if (cfg.playlistOffset == 0 && cfg.cleanPlaylistFolder) {
+	size_t startIndex = cfg.playlistOffset;
+	std::error_code dirEc;
+	if (cfg.playlistOffset == 0 && cfg.resume && std::filesystem::is_directory(playlistDir, dirEc)) {
+		startIndex = findResumeIndex(playlistDir, trackList, cfg.outputFormat);
+	}
+
+	if (startIndex > 0 && cfg.playlistOffset == 0) {
+		if (startIndex >= trackList.size()) {
+			logger::info("All ", trackList.size(), " tracks are already recorded in ", shared::pathToUtf8(playlistDir),
+				"; nothing to do");
+
+			return STM_OK;
+		}
+
+		const spotify::TRACK& next = trackList[startIndex];
+		logger::info("Resuming: tracks 1-", startIndex, " are already recorded, continuing with track ",
+			startIndex + 1, " of ", trackList.size(), ": ", next.artistName, " - ", next.trackName);
+	}
+	else if (cfg.playlistOffset == 0 && cfg.cleanPlaylistFolder) {
 		err = shared::removeDirectoryRecursive(playlistDir);
 		if (err == STM_OK) {
 			logger::info("Deleted previous recordings in: ", shared::pathToUtf8(playlistDir));
@@ -972,6 +1088,8 @@ STM_ERROR run()
 		return err;
 	}
 
+	removeLeftoverPartials(playlistDir);
+
 	for (std::vector<spotify::TRACK>::const_iterator i = trackList.begin(); i != trackList.end(); ++i) {
 		logger::print(i->artistName, " - ", i->trackName, " (", i->album, ") ");
 	}
@@ -979,9 +1097,9 @@ STM_ERROR run()
 	logger::info("Total playlist play time: ", formatTotalTime(trackList));
 	sleepMs(2000);
 
-	for (size_t i = cfg.playlistOffset; i < trackList.size(); i++) {
+	for (size_t i = startIndex; i < trackList.size(); i++) {
 		const spotify::TRACK& track = trackList[i];
-		logger::info("Track ", i, "/", trackList.size(), " Title: ", track.trackName,
+		logger::info("Track ", i + 1, "/", trackList.size(), " Title: ", track.trackName,
 			" Artist: ", track.artistName, " (", track.album, ")");
 		logger::info("Track Length: ", formatTrackLength(track.duration));
 
@@ -1003,8 +1121,7 @@ STM_ERROR run()
 
 int main(int argc, char** argv)
 {
-	std::signal(SIGINT, signalHandler);
-	std::signal(SIGABRT, signalHandler);
+	interrupt::install();
 	console::initUtf8();
 
 	commandLine args;
@@ -1032,6 +1149,12 @@ int main(int argc, char** argv)
 	}
 
 	console::restore();
+	if (err == STM_ERR_INTERRUPTED) {
+		logger::info("Stopped by Ctrl+C. Finished tracks are kept; the unfinished one was deleted");
+
+		return 130;
+	}
+
 	if (err != STM_OK) {
 		logger::error("Exiting with error: ", stmErrorString(err), " (", static_cast<int>(err), ")");
 

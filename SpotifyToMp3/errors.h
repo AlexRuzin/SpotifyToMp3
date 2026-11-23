@@ -16,7 +16,8 @@ typedef enum {
 	STM_ERR_ENCODER = -10,		// LAME failure
 	STM_ERR_CONFIG = -11,		// config file missing or invalid
 	STM_ERR_INPUT = -12,			// console input closed
-	STM_ERR_TIMEOUT = -13		// gave up waiting (e.g. for the browser login)
+	STM_ERR_TIMEOUT = -13,		// gave up waiting (e.g. for the browser login)
+	STM_ERR_INTERRUPTED = -14	// stopped by the user (Ctrl+C)
 } STM_ERROR;
 
 inline const char* stmErrorString(STM_ERROR err)
@@ -50,6 +51,8 @@ inline const char* stmErrorString(STM_ERROR err)
 		return "input closed";
 	case STM_ERR_TIMEOUT:
 		return "timed out";
+	case STM_ERR_INTERRUPTED:
+		return "interrupted";
 	default:
 		return "unknown error";
 	}

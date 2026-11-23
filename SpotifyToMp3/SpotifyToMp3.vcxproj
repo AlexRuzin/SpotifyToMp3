@@ -180,6 +180,7 @@
     <ClCompile Include="commandLine.cpp" />
     <ClCompile Include="console.cpp" />
     <ClCompile Include="flacEncoder.cpp" />
+    <ClCompile Include="interrupt.cpp" />
     <ClCompile Include="mp3Encoder.cpp" />
     <ClCompile Include="oauthLogin.cpp" />
     <ClCompile Include="shared.cpp" />
@@ -195,6 +196,7 @@
     <ClInclude Include="commandLine.h" />
     <ClInclude Include="console.h" />
     <ClInclude Include="flacEncoder.h" />
+    <ClInclude Include="interrupt.h" />
     <ClInclude Include="mp3Encoder.h" />
     <ClInclude Include="errors.h" />
     <ClInclude Include="logger.h" />

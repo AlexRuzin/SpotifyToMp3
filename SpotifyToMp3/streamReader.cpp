@@ -77,7 +77,6 @@ STM_ERROR streamReader::findDevice(const std::string& deviceName, PaDeviceIndex&
 		return err;
 	}
 
-	// Input devices only: an output with a similar name (e.g. "CABLE Input") cannot be recorded from
 	for (std::vector<INPUT_DEVICE>::const_iterator i = devices.begin(); i != devices.end(); ++i) {
 		if (nameMatches(i->name, deviceName)) {
 			out = i->index;

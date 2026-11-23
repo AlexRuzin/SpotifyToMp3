@@ -32,7 +32,6 @@ private:
 	FLAC__StreamEncoder* encoder = nullptr;
 	FLAC__StreamMetadata* metadata[metadataBlockCount] = { nullptr, nullptr };
 
-	// Samples reduced from 32-bit to bitsPerSample, one buffer per channel
 	std::vector<FLAC__int32> scaled[maxChannels];
 
 	STM_ERROR buildMetadata(const TrackTags& tags);
