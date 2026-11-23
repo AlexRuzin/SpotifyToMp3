@@ -3,15 +3,14 @@
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
-#include <iomanip>
 #include <memory>
-#include <sstream>
 
 #include <curl/curl.h>
 #include <rapidjson/document.h>
 
 #include "base64.h"
 #include "logger.h"
+#include "shared.h"
 
 namespace {
 
@@ -20,28 +19,6 @@ const std::string webApi = "https://api.spotify.com/v1";
 
 // Used when the config does not specify a refresh interval. Access tokens expire after 60 minutes.
 constexpr unsigned int defaultRefreshRateMinutes = 30;
-
-std::string url_encode(const std::string& value)
-{
-	std::ostringstream escaped;
-	escaped.fill('0');
-	escaped << std::hex << std::uppercase;
-
-	for (std::string::const_iterator i = value.begin(); i != value.end(); ++i) {
-		const unsigned char c = static_cast<unsigned char>(*i);
-
-		// Keep alphanumeric and other accepted characters intact
-		if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
-			escaped << *i;
-			continue;
-		}
-
-		// Any other characters are percent-encoded
-		escaped << '%' << std::setw(2) << static_cast<int>(c);
-	}
-
-	return escaped.str();
-}
 
 size_t writeCallback(void* contents, size_t size, size_t nmemb, void* userp)
 {
@@ -268,6 +245,23 @@ STM_ERROR spotify::getJson(const std::string& url, rapidjson::Document& doc)
 	return parseResponse(response, doc);
 }
 
+void spotify::setRefreshTokenCallback(RefreshTokenCallback callback)
+{
+	refreshTokenCallback = std::move(callback);
+}
+
+void spotify::updateRefreshToken(const std::string& newToken)
+{
+	if (newToken.empty() || newToken == refreshToken) {
+		return;
+	}
+
+	refreshToken = newToken;
+	if (refreshTokenCallback) {
+		refreshTokenCallback(refreshToken);
+	}
+}
+
 STM_ERROR spotify::startAccessTokenRefresh()
 {
 	const STM_ERROR err = authRefreshToken();
@@ -303,25 +297,38 @@ void spotify::refreshTokenLoop()
 
 STM_ERROR spotify::authRefreshToken()
 {
+	std::lock_guard<std::mutex> lock(apiSync);
+
 	if (refreshToken.empty()) {
 		logger::error("refreshToken cannot be empty with authRefreshToken()");
 
 		return STM_ERR_AUTH;
 	}
 
-	std::lock_guard<std::mutex> lock(apiSync);
-
-	const std::string postData = "grant_type=refresh_token&refresh_token=" + url_encode(refreshToken) +
-		"&client_id=" + url_encode(clientId) + "&client_secret=" + url_encode(clientSecret);
+	std::string postData;
+	STM_ERROR err = shared::buildQuery({
+		{ "grant_type", "refresh_token" },
+		{ "refresh_token", refreshToken },
+		{ "client_id", clientId },
+		{ "client_secret", clientSecret } }, postData);
+	if (err != STM_OK) {
+		return err;
+	}
 
 	std::string response;
-	STM_ERROR err = request("POST", accountsApi, { "Content-Type: application/x-www-form-urlencoded" }, &postData, response);
+	err = request("POST", accountsApi, { "Content-Type: application/x-www-form-urlencoded" }, &postData, response);
 	if (err != STM_OK) {
 		return err;
 	}
 
 	rapidjson::Document doc;
 	err = parseResponse(response, doc);
+	if (err == STM_ERR_API && getString(doc, "error") == "invalid_grant") {
+		logger::error("Spotify rejected the refresh token (revoked or expired)");
+
+		return STM_ERR_AUTH;
+	}
+
 	if (err != STM_OK) {
 		return err;
 	}
@@ -332,6 +339,61 @@ STM_ERROR spotify::authRefreshToken()
 
 		return STM_ERR_AUTH;
 	}
+
+	// Spotify may return a new refresh token; the old one can stop working after that
+	const std::string rotated = getString(doc, "refresh_token");
+	if (!rotated.empty() && rotated != refreshToken) {
+		logger::info("Spotify issued a new refresh token");
+		updateRefreshToken(rotated);
+	}
+
+	return STM_OK;
+}
+
+STM_ERROR spotify::exchangeAuthorizationCode(const std::string& code, const std::string& redirectUri)
+{
+	if (code.empty() || redirectUri.empty()) {
+		return STM_ERR_INVALID_ARG;
+	}
+
+	std::lock_guard<std::mutex> lock(apiSync);
+
+	const std::string raw = clientId + ":" + clientSecret;
+	const std::string authHeader = "Authorization: Basic " +
+		base64_encode(reinterpret_cast<const BYTE*>(raw.data()), raw.size());
+	std::string postData;
+	STM_ERROR err = shared::buildQuery({
+		{ "grant_type", "authorization_code" },
+		{ "code", code },
+		{ "redirect_uri", redirectUri } }, postData);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	std::string response;
+	err = request("POST", accountsApi, { authHeader, "Content-Type: application/x-www-form-urlencoded" }, &postData, response);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	rapidjson::Document doc;
+	err = parseResponse(response, doc);
+	if (err != STM_OK) {
+		logger::error("Failed to exchange authorization code: ", response);
+
+		return err == STM_ERR_API ? STM_ERR_AUTH : err;
+	}
+
+	const std::string newAccessToken = getString(doc, "access_token");
+	const std::string newRefreshToken = getString(doc, "refresh_token");
+	if (newAccessToken.empty() || newRefreshToken.empty()) {
+		logger::error("Token response is missing access_token or refresh_token");
+
+		return STM_ERR_AUTH;
+	}
+
+	accessToken = newAccessToken;
+	updateRefreshToken(newRefreshToken);
 
 	return STM_OK;
 }
@@ -450,8 +512,14 @@ STM_ERROR spotify::returnAllPlaylists(const std::string& playlistQueryString, st
 	out.clear();
 	std::lock_guard<std::mutex> lock(apiSync);
 
+	std::string query;
+	STM_ERROR err = shared::buildQuery({ { "q", playlistQueryString }, { "type", "playlist" } }, query);
+	if (err != STM_OK) {
+		return err;
+	}
+
 	rapidjson::Document doc;
-	const STM_ERROR err = getJson(webApi + "/search?q=" + url_encode(playlistQueryString) + "&type=playlist", doc);
+	err = getJson(webApi + "/search?" + query, doc);
 	if (err != STM_OK) {
 		return err;
 	}

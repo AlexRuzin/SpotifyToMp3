@@ -124,6 +124,7 @@
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp17</LanguageStandard>
       <RuntimeLibrary>MultiThreadedDebugDLL</RuntimeLibrary>
+      <AdditionalIncludeDirectories>...\vcpkg_installed\x64-windows\x64-windows\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
@@ -160,7 +161,7 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>NDEBUG;_CONSOLE;_SILENCE_CXX17_CODECVT_HEADER_DEPRECATION_WARNING;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NDEBUG;_CONSOLE;_SILENCE_CXX17_CODECVT_HEADER_DEPRECATION_WARNING;FLAC__NO_DLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp17</LanguageStandard>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
@@ -174,21 +175,35 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="audioEncoder.cpp" />
     <ClCompile Include="base64.cpp" />
+    <ClCompile Include="commandLine.cpp" />
+    <ClCompile Include="console.cpp" />
+    <ClCompile Include="flacEncoder.cpp" />
+    <ClCompile Include="mp3Encoder.cpp" />
+    <ClCompile Include="oauthLogin.cpp" />
     <ClCompile Include="shared.cpp" />
     <ClCompile Include="spotify.cpp" />
     <ClCompile Include="SpotifyToMp3.cpp" />
     <ClCompile Include="streamReader.cpp" />
+    <ClCompile Include="tokenStore.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="audioEncoder.h" />
+    <ClInclude Include="audioRecorder.h" />
     <ClInclude Include="base64.h" />
+    <ClInclude Include="commandLine.h" />
+    <ClInclude Include="console.h" />
+    <ClInclude Include="flacEncoder.h" />
+    <ClInclude Include="mp3Encoder.h" />
     <ClInclude Include="errors.h" />
     <ClInclude Include="logger.h" />
+    <ClInclude Include="oauthLogin.h" />
     <ClInclude Include="progressBar.h" />
-    <ClInclude Include="recordToMp3.h" />
     <ClInclude Include="shared.h" />
     <ClInclude Include="spotify.h" />
     <ClInclude Include="streamReader.h" />
+    <ClInclude Include="tokenStore.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

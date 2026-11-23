@@ -1,6 +1,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -32,6 +33,10 @@ public:
 		unsigned int numOfTracks = 0;
 	};
 
+	// Called with the new refresh token whenever Spotify issues one (login, or a rotated token on refresh).
+	// Runs while API calls are blocked, so it must not call back into this class.
+	typedef std::function<void(const std::string&)> RefreshTokenCallback;
+
 	// accessRefreshRate is in minutes
 	spotify(std::string clientId, std::string clientSecret, unsigned int accessRefreshRate);
 	spotify(std::string clientId, std::string clientSecret, std::string refreshToken, unsigned int accessRefreshRate);
@@ -40,8 +45,15 @@ public:
 	spotify(const spotify&) = delete;
 	spotify& operator=(const spotify&) = delete;
 
-	// Obtain an access token from the refresh token, then refresh it periodically in the background
+	// Set before startAccessTokenRefresh() / exchangeAuthorizationCode(); not thread-safe once refreshing has started
+	void setRefreshTokenCallback(RefreshTokenCallback callback);
+
+	// Obtain an access token from the refresh token, then refresh it periodically in the background.
+	// Returns STM_ERR_AUTH if there is no refresh token or Spotify rejected it (revoked / expired).
 	STM_ERROR startAccessTokenRefresh();
+
+	// Exchange an authorization code (from the browser login) for an access token and refresh token
+	STM_ERROR exchangeAuthorizationCode(const std::string& code, const std::string& redirectUri);
 
 	// Obtain access token (client_credentials, obsolete)
 	STM_ERROR obtainAccessToken();
@@ -87,7 +99,7 @@ public:
 		return std::unique_lock<std::mutex>(apiSync);
 	}
 
-private:
+	// A Spotify Connect device (a Spotify app that can play, e.g. on this PC)
 	struct SDEVICE {
 		std::string id;
 		std::string name;
@@ -98,9 +110,15 @@ private:
 		unsigned int volumePercent = 0;
 	};
 
+	// List the Spotify Connect devices that are online right now
+	STM_ERROR getDeviceList(std::vector<SDEVICE>& out);
+
+private:
+
 	const std::string clientId;
 	const std::string clientSecret;
-	const std::string refreshToken;
+	std::string refreshToken;	// guarded by apiSync; Spotify may rotate it on refresh
+	RefreshTokenCallback refreshTokenCallback;
 	const unsigned int accessTokenRefreshRate;
 
 	std::string accessToken;
@@ -119,9 +137,11 @@ private:
 
 	// Generate an access token from the refresh token
 	STM_ERROR authRefreshToken();
-	void refreshTokenLoop();
 
-	STM_ERROR getDeviceList(std::vector<SDEVICE>& out);
+	// Store a refresh token from a token response and notify the callback if it changed.
+	// The caller must hold apiSync.
+	void updateRefreshToken(const std::string& newToken);
+	void refreshTokenLoop();
 
 	// Perform an HTTP request and store the response body in `response`.
 	// Returns STM_ERR_NETWORK on transport errors. The caller must hold apiSync.

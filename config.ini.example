@@ -1,0 +1,80 @@
+# SpotifyToMp3 configuration template.
+# Copy this file to config.ini (next to the executable or in any parent folder) and fill in the <...> values.
+# config.ini holds your Spotify secret and is excluded from git; this example file is safe to commit.
+#
+# All settings go in the [api] section. Only clientId, clientSecret, defaultSpotifyDevice and
+# defaultAudioDevice are required; anything left out uses the default shown.
+# Run "SpotifyToMp3.exe --list-devices" to see the device names you can use.
+
+[api]
+
+# ---- Spotify app & login ----
+# From https://developer.spotify.com/dashboard -> your app -> Settings.
+# The app's Redirect URI must be exactly http://127.0.0.1:8888/callback (or the redirectPort below).
+clientId=<client ID>
+clientSecret=<client secret>
+
+# Leave empty. The browser login stores the token in Windows Credential Manager.
+# A token put here is used first, then moved into Credential Manager (with tokenStorage=credman)
+refreshToken=
+
+# Where to keep the refresh token: credman (default), memory, or config
+tokenStorage=credman
+
+# Port for the login redirect: http://127.0.0.1:<port>/callback (1-65535, default 8888)
+redirectPort=8888
+
+# Seconds to wait for you to finish the browser login (30-3600, default 180)
+loginTimeout=180
+
+# Minutes between access token refreshes (1-59; 0 or unset = 30). Tokens expire after 60.
+accessTokenRefresh=15
+
+# ---- Playlist ----
+# search: pick a playlist interactively. static: use playlistSearch/playlistAuthor. id: enter a playlist ID
+mode=search
+playlistSearch=<playlist name, for mode=static>
+playlistAuthor=<playlist owner, for mode=static>
+
+# Start at this track number (0 = first). Use it to resume an interrupted run.
+playlistTrackOffset=0
+
+# ---- Devices ----
+# The Spotify app the program tells to play (a Spotify Connect device), NOT an audio device.
+# Usually your PC's name. Must match exactly; see "Spotify Connect devices" in --list-devices.
+defaultSpotifyDevice=<Spotify Connect device name>
+
+# The input to record from. Part of the name is enough; see "Audio input devices" in --list-devices.
+# With VB-Audio Virtual Cable, route Spotify's output to "CABLE Input" in the Windows volume mixer
+# and record from "CABLE Output".
+defaultAudioDevice=CABLE Output
+
+# ---- Output ----
+# Recording format: mp3 (default) or flac
+outputFormat=mp3
+
+# MP3 bitrate in kbps: 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256 or 320 (default)
+mp3Bitrate=320
+
+# FLAC compression, 0 (fastest) to 8 (smallest). Always lossless; only file size and speed change. Default 5
+flacCompression=5
+
+# FLAC bit depth: 16 or 24 (default)
+flacBitDepth=24
+
+# Folder for the playlist folders (created if missing). Empty = the folder you start the app from
+outputDirectory=
+
+# Delete the playlist's folder (and any earlier recordings in it) before recording from track 0.
+# Set to false to keep existing files; same-named tracks are still overwritten. Default true
+cleanPlaylistFolder=true
+
+# Pause before each track in milliseconds, so the audio device and Spotify settle (0-60000, default 3000)
+trackDelayMs=3000
+
+# ---- Logging ----
+# debug, info (default), warn or error
+logLevel=info
+
+# Prefix log lines with the time (default false)
+logTimestamps=false

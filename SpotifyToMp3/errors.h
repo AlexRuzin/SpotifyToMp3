@@ -15,7 +15,8 @@ typedef enum {
 	STM_ERR_AUDIO = -9,			// PortAudio failure
 	STM_ERR_ENCODER = -10,		// LAME failure
 	STM_ERR_CONFIG = -11,		// config file missing or invalid
-	STM_ERR_INPUT = -12			// console input closed
+	STM_ERR_INPUT = -12,			// console input closed
+	STM_ERR_TIMEOUT = -13		// gave up waiting (e.g. for the browser login)
 } STM_ERROR;
 
 inline const char* stmErrorString(STM_ERROR err)
@@ -47,6 +48,8 @@ inline const char* stmErrorString(STM_ERROR err)
 		return "configuration error";
 	case STM_ERR_INPUT:
 		return "input closed";
+	case STM_ERR_TIMEOUT:
+		return "timed out";
 	default:
 		return "unknown error";
 	}

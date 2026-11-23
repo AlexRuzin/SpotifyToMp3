@@ -3,25 +3,37 @@
 #include <algorithm>
 #include <chrono>
 #include <csignal>
+#include <cctype>
+#include <cerrno>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
 
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <Windows.h>
+
 #include <INIReader.h>
 
+#include "commandLine.h"
+#include "console.h"
 #include "errors.h"
 #include "logger.h"
+#include "oauthLogin.h"
 #include "shared.h"
-#include "recordToMp3.h"
+#include "audioRecorder.h"
 #include "streamReader.h"
 #include "spotify.h"
+#include "tokenStore.h"
 #include "progressBar.h"
 
 namespace {
 
-const std::string configFilename = "..\\..\\config.ini";
+const std::string configFilename = "config.ini";
 
 enum class Mode {
 	// Use ini to configure a static playlist
@@ -32,6 +44,18 @@ enum class Mode {
 
 	// Specify a playlist ID
 	IdOnly
+};
+
+// Where the refresh token is kept between runs
+enum class TokenStorage {
+	// Windows Credential Manager (default)
+	CredentialManager,
+
+	// Never written anywhere; log in through the browser on every run
+	Memory,
+
+	// Plain text in config.ini
+	ConfigFile
 };
 
 struct Config {
@@ -49,6 +73,30 @@ struct Config {
 	std::string defaultAudioDevice;
 
 	unsigned int accessTokenRefresh = 0; // minutes
+
+	// Loopback port for the browser login redirect (http://127.0.0.1:<port>/callback)
+	unsigned short redirectPort = oauth::defaultRedirectPort;
+
+	TokenStorage tokenStorage = TokenStorage::CredentialManager;
+
+	// Seconds to wait for the browser login
+	unsigned int loginTimeoutSeconds = oauth::defaultLoginTimeoutSeconds;
+
+	// Recording format; see audioEncoder.h
+	OutputFormat outputFormat = OutputFormat::Mp3;
+	EncoderSettings encoderSettings;
+
+	// Where playlist folders are created; empty means the current directory
+	std::filesystem::path outputDirectory;
+
+	// Delete the playlist folder before recording from the first track
+	bool cleanPlaylistFolder = true;
+
+	// Pause before each track, so the audio device and Spotify client can settle
+	unsigned int trackDelayMs = 3000;
+
+	logger::Level logLevel = logger::Level::Info;
+	bool logTimestamps = false;
 };
 
 void sleepMs(unsigned int ms)
@@ -56,9 +104,157 @@ void sleepMs(unsigned int ms)
 	std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
 
-STM_ERROR processIni(const std::string& filename, Config& cfg)
+// Locate the config file by checking the executable's directory, then each parent directory.
+// Returns STM_ERR_NOT_FOUND if it is not found anywhere up to the drive root.
+STM_ERROR findConfigFile(std::filesystem::path& out)
 {
-	INIReader reader(filename);
+	wchar_t exePath[MAX_PATH];
+	const DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+	if (len == 0 || len >= MAX_PATH) {
+		logger::error("Failed to get executable path");
+
+		return STM_ERR_IO;
+	}
+
+	std::filesystem::path dir = std::filesystem::path(exePath).parent_path();
+	for (;;) {
+		const std::filesystem::path candidate = dir / configFilename;
+		std::error_code ec;
+		if (std::filesystem::is_regular_file(candidate, ec)) {
+			out = candidate;
+
+			return STM_OK;
+		}
+
+		const std::filesystem::path parent = dir.parent_path();
+		if (parent == dir) {
+			break;
+		}
+
+		dir = parent;
+	}
+
+	logger::error("Could not find ", configFilename, " in the executable's directory or any parent directory");
+
+	return STM_ERR_NOT_FOUND;
+}
+
+// Read a whole-number setting. A missing key gives `def`; anything that is not a number,
+// or is outside [minValue, maxValue], is a config error (INIReader::GetInteger would silently use the default).
+STM_ERROR readInt(const INIReader& reader, const std::string& sec, const char* key,
+	long def, long minValue, long maxValue, long& out)
+{
+	const std::string text = reader.GetString(sec, key, "");
+	if (text.empty()) {
+		out = def;
+
+		return STM_OK;
+	}
+
+	char* end = nullptr;
+	errno = 0;
+	const long value = std::strtol(text.c_str(), &end, 10);
+	if (errno != 0 || end == text.c_str() || *end != '\0') {
+		logger::error(key, " must be a whole number, got \"", text, "\"");
+
+		return STM_ERR_CONFIG;
+	}
+
+	if (value < minValue || value > maxValue) {
+		logger::error(key, " must be between ", minValue, " and ", maxValue, ", got ", value);
+
+		return STM_ERR_CONFIG;
+	}
+
+	out = value;
+
+	return STM_OK;
+}
+
+// Read a true/false setting (true/false, yes/no, on/off, 1/0). A missing key gives `def`.
+STM_ERROR readBool(const INIReader& reader, const std::string& sec, const char* key, bool def, bool& out)
+{
+	std::string text = reader.GetString(sec, key, "");
+	for (std::string::iterator i = text.begin(); i != text.end(); ++i) {
+		*i = static_cast<char>(std::tolower(static_cast<unsigned char>(*i)));
+	}
+
+	if (text.empty()) {
+		out = def;
+
+		return STM_OK;
+	}
+
+	if (text == "true" || text == "yes" || text == "on" || text == "1") {
+		out = true;
+
+		return STM_OK;
+	}
+
+	if (text == "false" || text == "no" || text == "off" || text == "0") {
+		out = false;
+
+		return STM_OK;
+	}
+
+	logger::error(key, " must be true or false, got \"", text, "\"");
+
+	return STM_ERR_CONFIG;
+}
+
+// LAME's constant bitrates for MPEG-1 (32 kHz and up)
+bool isValidMp3Bitrate(long kbps)
+{
+	static const long valid[] = { 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320 };
+	for (size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
+		if (valid[i] == kbps) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+STM_ERROR parseLogLevel(const std::string& name, logger::Level& out)
+{
+	if (name == "debug") {
+		out = logger::Level::Debug;
+	}
+	else if (name == "info") {
+		out = logger::Level::Info;
+	}
+	else if (name == "warn") {
+		out = logger::Level::Warn;
+	}
+	else if (name == "error") {
+		out = logger::Level::Error;
+	}
+	else {
+		logger::error("Unknown logLevel: ", name, " (use debug, info, warn or error)");
+
+		return STM_ERR_CONFIG;
+	}
+
+	return STM_OK;
+}
+
+STM_ERROR processIni(const std::filesystem::path& filename, Config& cfg)
+{
+	// Read the file ourselves: INIReader(std::string) opens it with the ANSI code page,
+	// which fails for paths with characters outside it
+	std::string content;
+	{
+		std::ifstream in(filename, std::ios::binary);
+		if (!in.is_open()) {
+			logger::error("Failed to open ini: ", shared::pathToUtf8(filename));
+
+			return STM_ERR_CONFIG;
+		}
+
+		content.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+	}
+
+	INIReader reader(content.data(), content.size());
 	if (reader.ParseError() < 0) {
 		logger::error("Failed to load ini");
 
@@ -90,8 +286,217 @@ STM_ERROR processIni(const std::string& filename, Config& cfg)
 	cfg.playlist = reader.Get(sec, "playlistSearch", "unknown");
 	cfg.author = reader.Get(sec, "playlistAuthor", "unknown");
 	cfg.defaultAudioDevice = reader.Get(sec, "defaultAudioDevice", "unknown");
-	cfg.playlistOffset = static_cast<unsigned int>(std::max(0L, reader.GetInteger(sec, "playlistTrackOffset", 0)));
-	cfg.accessTokenRefresh = static_cast<unsigned int>(std::max(0L, reader.GetInteger(sec, "accessTokenRefresh", 0)));
+
+	long value = 0;
+	STM_ERROR err = readInt(reader, sec, "playlistTrackOffset", 0, 0, 1000000, value);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	cfg.playlistOffset = static_cast<unsigned int>(value);
+
+	// Access tokens expire after 60 minutes, so refresh before that; 0 uses the built-in default
+	err = readInt(reader, sec, "accessTokenRefresh", 0, 0, 59, value);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	cfg.accessTokenRefresh = static_cast<unsigned int>(value);
+
+	err = readInt(reader, sec, "redirectPort", oauth::defaultRedirectPort, 1, 65535, value);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	cfg.redirectPort = static_cast<unsigned short>(value);
+
+	err = readInt(reader, sec, "loginTimeout", oauth::defaultLoginTimeoutSeconds, 30, 3600, value);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	cfg.loginTimeoutSeconds = static_cast<unsigned int>(value);
+
+	const std::string storage = reader.GetString(sec, "tokenStorage", "credman");
+	if (storage == "credman") {
+		cfg.tokenStorage = TokenStorage::CredentialManager;
+	}
+	else if (storage == "memory") {
+		cfg.tokenStorage = TokenStorage::Memory;
+	}
+	else if (storage == "config") {
+		cfg.tokenStorage = TokenStorage::ConfigFile;
+	}
+	else {
+		logger::error("Unknown tokenStorage: ", storage, " (use credman, memory or config)");
+
+		return STM_ERR_CONFIG;
+	}
+
+	err = parseOutputFormat(reader.GetString(sec, "outputFormat", "mp3"), cfg.outputFormat);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	err = readInt(reader, sec, "mp3Bitrate", cfg.encoderSettings.mp3BitrateKbps, 32, 320, value);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	if (!isValidMp3Bitrate(value)) {
+		logger::error("mp3Bitrate must be one of 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320; got ", value);
+
+		return STM_ERR_CONFIG;
+	}
+
+	cfg.encoderSettings.mp3BitrateKbps = static_cast<int>(value);
+
+	err = readInt(reader, sec, "flacCompression", cfg.encoderSettings.flacCompressionLevel, 0, 8, value);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	cfg.encoderSettings.flacCompressionLevel = static_cast<unsigned int>(value);
+
+	err = readInt(reader, sec, "flacBitDepth", cfg.encoderSettings.flacBitsPerSample, 16, 24, value);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	if (value != 16 && value != 24) {
+		logger::error("flacBitDepth must be 16 or 24, got ", value);
+
+		return STM_ERR_CONFIG;
+	}
+
+	cfg.encoderSettings.flacBitsPerSample = static_cast<unsigned int>(value);
+
+	// UTF-8 in the ini, so folder names in any language work
+	cfg.outputDirectory = shared::utf8ToPath(reader.GetString(sec, "outputDirectory", ""));
+
+	err = readBool(reader, sec, "cleanPlaylistFolder", true, cfg.cleanPlaylistFolder);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	err = readInt(reader, sec, "trackDelayMs", 3000, 0, 60000, value);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	cfg.trackDelayMs = static_cast<unsigned int>(value);
+
+	err = parseLogLevel(reader.GetString(sec, "logLevel", "info"), cfg.logLevel);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	err = readBool(reader, sec, "logTimestamps", false, cfg.logTimestamps);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	return STM_OK;
+}
+
+// Find the saved refresh token; `out` is left empty if there is none.
+// A token in config.ini always wins, so manual setup and tools/getRefreshToken.ps1 keep working.
+// With Credential Manager storage, that token is moved into Credential Manager and cleared from the file.
+STM_ERROR loadRefreshToken(const Config& cfg, const std::filesystem::path& configPath, std::string& out)
+{
+	out.clear();
+	const bool inConfigFile = oauth::isValueSet(cfg.refreshToken);
+	if (cfg.tokenStorage != TokenStorage::CredentialManager) {
+		if (inConfigFile) {
+			out = cfg.refreshToken;
+		}
+
+		return STM_OK;
+	}
+
+	if (inConfigFile) {
+		STM_ERROR err = tokenStore::writeRefreshToken(cfg.clientId, cfg.refreshToken);
+		if (err != STM_OK) {
+			logger::error("Failed to move the refresh token from config.ini into Windows Credential Manager");
+
+			return err;
+		}
+
+		err = oauth::saveRefreshToken(configPath, "");
+		if (err != STM_OK) {
+			logger::warn("Refresh token copied into Windows Credential Manager, but it could not be cleared from ",
+				shared::pathToUtf8(configPath), "; remove it by hand");
+		}
+		else {
+			logger::info("Moved the refresh token from config.ini into Windows Credential Manager");
+		}
+
+		out = cfg.refreshToken;
+
+		return STM_OK;
+	}
+
+	const STM_ERROR err = tokenStore::readRefreshToken(cfg.clientId, out);
+	if (err == STM_ERR_NOT_FOUND) {
+		return STM_OK;
+	}
+
+	if (err != STM_OK) {
+		logger::error("Could not read the refresh token from Windows Credential Manager. "
+			"Set tokenStorage=config to keep it in config.ini instead");
+
+		return err;
+	}
+
+	logger::info("Loaded refresh token from Windows Credential Manager (", tokenStore::credentialName(cfg.clientId), ")");
+
+	return STM_OK;
+}
+
+// Persist every new refresh token (first login, re-login, or rotation during a refresh)
+void setTokenSaver(spotify& spot, const Config& cfg, const std::filesystem::path& configPath)
+{
+	if (cfg.tokenStorage == TokenStorage::CredentialManager) {
+		const std::string clientId = cfg.clientId;
+		spot.setRefreshTokenCallback([clientId](const std::string& token) {
+			if (tokenStore::writeRefreshToken(clientId, token) == STM_OK) {
+				logger::info("Saved refresh token to Windows Credential Manager");
+			}
+		});
+	}
+	else if (cfg.tokenStorage == TokenStorage::ConfigFile) {
+		spot.setRefreshTokenCallback([configPath](const std::string& token) {
+			if (oauth::saveRefreshToken(configPath, token) == STM_OK) {
+				logger::info("Saved refresh token to ", shared::pathToUtf8(configPath));
+			}
+		});
+	}
+	else {
+		logger::info("tokenStorage=memory: the refresh token is kept in memory only and not saved");
+	}
+}
+
+// Log in through the browser. The new refresh token is saved to the config by the spotify callback.
+STM_ERROR browserLogin(spotify& spot, const Config& cfg)
+{
+	std::string code;
+	STM_ERROR err = oauth::requestAuthorizationCode(cfg.clientId, cfg.redirectPort,
+		cfg.loginTimeoutSeconds, code);
+	if (err != STM_OK) {
+		logger::error("Spotify login failed. Check that the app's Redirect URI is exactly ",
+			oauth::redirectUri(cfg.redirectPort));
+
+		return err;
+	}
+
+	err = spot.exchangeAuthorizationCode(code, oauth::redirectUri(cfg.redirectPort));
+	if (err != STM_OK) {
+		logger::error("Failed to exchange the authorization code for tokens");
+
+		return err;
+	}
+
+	logger::info("Spotify login succeeded");
 
 	return STM_OK;
 }
@@ -131,8 +536,9 @@ STM_ERROR searchConsole(spotify& s, spotify::PLAYLIST& out)
 	for (;;) {
 		logger::prompt("Enter playlist search term: ");
 		std::string term;
-		if (!std::getline(std::cin, term)) {
-			return STM_ERR_INPUT;
+		STM_ERROR err = console::readLine(term);
+		if (err != STM_OK) {
+			return err;
 		}
 
 		std::vector<spotify::PLAYLIST> playlists;
@@ -152,8 +558,9 @@ STM_ERROR searchConsole(spotify& s, spotify::PLAYLIST& out)
 		}
 
 		logger::prompt("Select playlist number (\"Q\" to search again): ");
-		if (!std::getline(std::cin, term)) {
-			return STM_ERR_INPUT;
+		err = console::readLine(term);
+		if (err != STM_OK) {
+			return err;
 		}
 
 		if (term == "Q" || term == "q") {
@@ -190,15 +597,18 @@ void displayTrackProgress(unsigned int durationMs, spotify& s)
 	pb.done();
 }
 
-STM_ERROR recordTrack(spotify& spot, const spotify::TRACK& track, const std::filesystem::path& playlistDir, PaDeviceIndex audioDevice)
+STM_ERROR recordTrack(spotify& spot, const spotify::TRACK& track, const std::filesystem::path& playlistDir,
+	PaDeviceIndex audioDevice, const Config& cfg)
 {
 	const std::filesystem::path file = playlistDir /
-		(shared::sanitizeFilename(track.artistName + " - " + track.trackName) + ".mp3");
+		shared::utf8ToPath(shared::sanitizeFilename(track.artistName + " - " + track.trackName) +
+			outputFormatExtension(cfg.outputFormat));
 
-	recordToMp3 mp3(file.string(), audioDevice, Id3Tags{ track.artistName, track.trackName, track.album, track.year });
-	STM_ERROR err = mp3.start();
+	audioRecorder recorder(file, audioDevice, TrackTags{ track.artistName, track.trackName, track.album, track.year },
+		cfg.outputFormat, cfg.encoderSettings);
+	STM_ERROR err = recorder.start();
 	if (err != STM_OK) {
-		logger::error("Failed to start recording: ", file.string());
+		logger::error("Failed to start recording: ", shared::pathToUtf8(file));
 
 		return err;
 	}
@@ -220,7 +630,12 @@ STM_ERROR recordTrack(spotify& spot, const spotify::TRACK& track, const std::fil
 	}
 
 	logger::info("Gracefully closing current stream");
-	mp3.close();
+	err = recorder.close();
+	if (err != STM_OK) {
+		logger::error("Failed to finalize: ", shared::pathToUtf8(file));
+
+		return err;
+	}
 
 	return STM_OK;
 }
@@ -228,26 +643,198 @@ STM_ERROR recordTrack(spotify& spot, const spotify::TRACK& track, const std::fil
 void signalHandler(int /*signal*/)
 {
 	logger::info("Caught exit signal");
+	console::restore();
 	std::_Exit(0);
 }
 
-STM_ERROR run()
+// Find and parse config.ini, and apply its logging settings
+STM_ERROR loadConfig(std::filesystem::path& configPath, Config& cfg)
 {
-	logger::info("Parsing config: ", configFilename);
-	Config cfg;
-	STM_ERROR err = processIni(configFilename, cfg);
+	STM_ERROR err = findConfigFile(configPath);
 	if (err != STM_OK) {
-		logger::error("Failed to parse config: ", configFilename);
+		return err;
+	}
+
+	logger::info("Parsing config: ", shared::pathToUtf8(configPath));
+	err = processIni(configPath, cfg);
+	if (err != STM_OK) {
+		logger::error("Failed to parse config: ", shared::pathToUtf8(configPath));
 
 		return err;
 	}
 
+	logger::setLevel(cfg.logLevel);
+	logger::setTimestamps(cfg.logTimestamps);
+
+	return STM_OK;
+}
+
+// Check the Spotify app settings and find the saved refresh token (empty if there is none)
+STM_ERROR prepareSpotifyLogin(const Config& cfg, const std::filesystem::path& configPath, std::string& savedRefreshToken)
+{
+	if (!oauth::isValueSet(cfg.clientId) || !oauth::isValueSet(cfg.clientSecret)) {
+		logger::error("Set clientId and clientSecret in ", shared::pathToUtf8(configPath));
+
+		return STM_ERR_CONFIG;
+	}
+
+	return loadRefreshToken(cfg, configPath, savedRefreshToken);
+}
+
+// Get an access token: from the saved refresh token, or through the browser login if there is none
+// or Spotify rejects it. Starts the background refresh.
+STM_ERROR authenticate(spotify& spot, const Config& cfg, const std::filesystem::path& configPath, bool haveRefreshToken)
+{
+	setTokenSaver(spot, cfg, configPath);
+
+	STM_ERROR err = STM_OK;
+	if (!haveRefreshToken) {
+		logger::info("No saved refresh token; starting Spotify login");
+		err = browserLogin(spot, cfg);
+		if (err != STM_OK) {
+			return err;
+		}
+	}
+
 	logger::info("Attempting authentication using refresh token");
-	spotify spot{ cfg.clientId, cfg.clientSecret, cfg.refreshToken, cfg.accessTokenRefresh };
 	err = spot.startAccessTokenRefresh();
+	if (err == STM_ERR_AUTH && haveRefreshToken) {
+		logger::warn("Saved refresh token no longer works; starting Spotify login");
+		err = browserLogin(spot, cfg);
+		if (err != STM_OK) {
+			return err;
+		}
+
+		err = spot.startAccessTokenRefresh();
+	}
+
 	if (err != STM_OK) {
 		logger::error("Failed to obtain access token from refresh token");
 
+		return err;
+	}
+
+	return STM_OK;
+}
+
+// Print the input devices PortAudio can record from, marking the one defaultAudioDevice selects
+STM_ERROR printAudioDevices(const Config& cfg)
+{
+	streamReader portAudio;
+	STM_ERROR err = portAudio.init();
+	if (err != STM_OK) {
+		return err;
+	}
+
+	std::vector<streamReader::INPUT_DEVICE> devices;
+	err = portAudio.listInputDevices(devices);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	logger::print("");
+	logger::print("Audio input devices (use part of a name for defaultAudioDevice):");
+	if (devices.empty()) {
+		logger::print("    none found");
+	}
+
+	// The first match is the one recording would use, same as streamReader::findDevice()
+	bool matched = false;
+	for (std::vector<streamReader::INPUT_DEVICE>::const_iterator i = devices.begin(); i != devices.end(); ++i) {
+		const bool selected = !matched && streamReader::nameMatches(i->name, cfg.defaultAudioDevice);
+		matched = matched || selected;
+		logger::print("  [", i->index, "] ", i->name, "  (", i->hostApi, ", ", i->maxInputChannels, " ch, ",
+			static_cast<long>(i->defaultSampleRate), " Hz)", selected ? "   <- selected by defaultAudioDevice" : "");
+	}
+
+	if (!matched) {
+		logger::print("  defaultAudioDevice=", cfg.defaultAudioDevice, " matches none of these");
+	}
+
+	return STM_OK;
+}
+
+// Print the Spotify Connect devices that are online, marking the one defaultSpotifyDevice selects
+STM_ERROR printSpotifyDevices(const Config& cfg, const std::filesystem::path& configPath)
+{
+	std::string savedRefreshToken;
+	STM_ERROR err = prepareSpotifyLogin(cfg, configPath, savedRefreshToken);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	spotify spot{ cfg.clientId, cfg.clientSecret, savedRefreshToken, cfg.accessTokenRefresh };
+	err = authenticate(spot, cfg, configPath, !savedRefreshToken.empty());
+	if (err != STM_OK) {
+		return err;
+	}
+
+	std::vector<spotify::SDEVICE> devices;
+	err = spot.getDeviceList(devices);
+	if (err != STM_OK) {
+		logger::error("Failed to get the Spotify device list");
+
+		return err;
+	}
+
+	logger::print("");
+	logger::print("Spotify Connect devices (use the exact name for defaultSpotifyDevice):");
+	if (devices.empty()) {
+		logger::print("    none online. Open Spotify on the PC that should play, then run this again");
+	}
+
+	bool matched = false;
+	for (std::vector<spotify::SDEVICE>::const_iterator i = devices.begin(); i != devices.end(); ++i) {
+		const bool selected = i->name == cfg.defaultSpotifyDevice;
+		matched = matched || selected;
+		logger::print("    ", i->name, "  (", i->type, i->isActive ? ", playing now" : "", ")",
+			selected ? "   <- selected by defaultSpotifyDevice" : "");
+	}
+
+	if (!matched && !devices.empty()) {
+		logger::print("  defaultSpotifyDevice=", cfg.defaultSpotifyDevice, " matches none of these (names are case-sensitive)");
+	}
+
+	return STM_OK;
+}
+
+// --list-devices: show the values defaultAudioDevice and defaultSpotifyDevice can take
+STM_ERROR listDevices()
+{
+	std::filesystem::path configPath;
+	Config cfg;
+	STM_ERROR err = loadConfig(configPath, cfg);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	// Audio devices first: they need no login, so they show up even if Spotify fails
+	err = printAudioDevices(cfg);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	return printSpotifyDevices(cfg, configPath);
+}
+
+STM_ERROR run()
+{
+	std::filesystem::path configPath;
+	Config cfg;
+	STM_ERROR err = loadConfig(configPath, cfg);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	std::string savedRefreshToken;
+	err = prepareSpotifyLogin(cfg, configPath, savedRefreshToken);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	spotify spot{ cfg.clientId, cfg.clientSecret, savedRefreshToken, cfg.accessTokenRefresh };
+	err = authenticate(spot, cfg, configPath, !savedRefreshToken.empty());
+	if (err != STM_OK) {
 		return err;
 	}
 
@@ -273,8 +860,9 @@ STM_ERROR run()
 
 	case Mode::IdOnly:
 		logger::prompt("Enter playlist ID: ");
-		if (!std::getline(std::cin, playlistId)) {
-			return STM_ERR_INPUT;
+		err = console::readLine(playlistId);
+		if (err != STM_OK) {
+			return err;
 		}
 
 		break;
@@ -338,6 +926,7 @@ STM_ERROR run()
 		logger::info("Playlist offset: ", cfg.playlistOffset);
 	}
 
+	logger::info("Output format: ", outputFormatName(cfg.outputFormat));
 	logger::info("Initializing PA for audio device: ", cfg.defaultAudioDevice);
 	streamReader portAudio;
 	err = portAudio.init();
@@ -359,17 +948,26 @@ STM_ERROR run()
 	logger::info("Using device: ", audioInfo->name);
 	logger::info("Default device sample rate: ", audioInfo->defaultSampleRate);
 
-	const std::filesystem::path playlistDir = shared::sanitizeFilename(playlistName + " - " + owner);
+	const std::filesystem::path playlistDir = cfg.outputDirectory /
+		shared::utf8ToPath(shared::sanitizeFilename(playlistName + " - " + owner));
 
 	// Only start from scratch when not resuming from an offset
-	if (cfg.playlistOffset == 0) {
-		shared::removeDirectoryRecursive(playlistDir.string());
+	if (cfg.playlistOffset == 0 && cfg.cleanPlaylistFolder) {
+		err = shared::removeDirectoryRecursive(playlistDir);
+		if (err == STM_OK) {
+			logger::info("Deleted previous recordings in: ", shared::pathToUtf8(playlistDir));
+		}
+		else if (err != STM_ERR_NOT_FOUND) {
+			logger::error("Failed to delete old playlist folder: ", shared::pathToUtf8(playlistDir));
+
+			return err;
+		}
 	}
 
-	logger::info("Creating directory: ", playlistDir.string());
-	err = shared::createDirectory(playlistDir.string());
+	logger::info("Creating directory: ", shared::pathToUtf8(playlistDir));
+	err = shared::createDirectory(playlistDir);
 	if (err != STM_OK) {
-		logger::error("Failed to create directory: ", playlistDir.string());
+		logger::error("Failed to create directory: ", shared::pathToUtf8(playlistDir));
 
 		return err;
 	}
@@ -388,9 +986,9 @@ STM_ERROR run()
 		logger::info("Track Length: ", formatTrackLength(track.duration));
 
 		// Give the audio device / Spotify client time to settle between tracks
-		sleepMs(3000);
+		sleepMs(cfg.trackDelayMs);
 
-		err = recordTrack(spot, track, playlistDir, audioDevice);
+		err = recordTrack(spot, track, playlistDir, audioDevice, cfg);
 		if (err != STM_OK) {
 			return err;
 		}
@@ -403,12 +1001,37 @@ STM_ERROR run()
 
 }
 
-int main()
+int main(int argc, char** argv)
 {
 	std::signal(SIGINT, signalHandler);
 	std::signal(SIGABRT, signalHandler);
+	console::initUtf8();
 
-	const STM_ERROR err = run();
+	commandLine args;
+	if (args.parse(argc, argv) != STM_OK) {
+		commandLine::printUsage();
+		console::restore();
+
+		return 1;
+	}
+
+	STM_ERROR err = STM_OK;
+	switch (args.getCommand()) {
+	case commandLine::Command::Help:
+		commandLine::printUsage();
+		console::restore();
+
+		return 0;
+	case commandLine::Command::ListDevices:
+		err = listDevices();
+		break;
+	case commandLine::Command::Record:
+	default:
+		err = run();
+		break;
+	}
+
+	console::restore();
 	if (err != STM_OK) {
 		logger::error("Exiting with error: ", stmErrorString(err), " (", static_cast<int>(err), ")");
 
