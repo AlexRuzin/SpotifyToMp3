@@ -1,6 +1,7 @@
 #pragma once
 
 #include <fstream>
+#include <stdint.h>
 #include <vector>
 
 #include <lame/lame.h>
@@ -22,7 +23,7 @@ private:
 	const int bitrateKbps;
 	int channels = 0;
 	std::ofstream out;
-	std::vector<unsigned char> buf;
+	std::vector<uint8_t> buf;
 	lame_global_flags* lameFlags = nullptr;
 
 	// Write `bytes` of encoded output from buf; a negative count is a LAME error

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <climits>
 #include <filesystem>
+#include <stdint.h>
 #include <system_error>
 
 #include <curl/curl.h>
@@ -162,18 +163,18 @@ std::wstring shared::utf8ToWide(const std::string& utf8)
     out.reserve(utf8.size());
     size_t i = 0;
     while (i < utf8.size()) {
-        const unsigned char c = static_cast<unsigned char>(utf8[i]);
-        unsigned int cp = 0xFFFD;
+        const uint8_t c = static_cast<uint8_t>(utf8[i]);
+        uint32_t cp = 0xFFFD;
         size_t len = 1;
         if (c < 0x80) {
             cp = c;
         }
         else if (c >= 0xC2 && c <= 0xF4) {
             const size_t need = c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4);
-            unsigned int value = c & (need == 2 ? 0x1F : (need == 3 ? 0x0F : 0x07));
+            uint32_t value = c & (need == 2 ? 0x1F : (need == 3 ? 0x0F : 0x07));
             size_t k = 1;
-            while (k < need && i + k < utf8.size() && (static_cast<unsigned char>(utf8[i + k]) & 0xC0) == 0x80) {
-                value = (value << 6) | (static_cast<unsigned char>(utf8[i + k]) & 0x3F);
+            while (k < need && i + k < utf8.size() && (static_cast<uint8_t>(utf8[i + k]) & 0xC0) == 0x80) {
+                value = (value << 6) | (static_cast<uint8_t>(utf8[i + k]) & 0x3F);
                 k++;
             }
 

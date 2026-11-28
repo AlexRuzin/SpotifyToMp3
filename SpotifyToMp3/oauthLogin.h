@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <stdint.h>
 #include <string>
 
 #include "errors.h"
@@ -11,24 +12,24 @@
 namespace oauth
 {
 
-constexpr unsigned short defaultRedirectPort = 8888;
+constexpr uint16_t defaultRedirectPort = 8888;
 
 // Default time to wait for the user to finish logging in
-constexpr unsigned int defaultLoginTimeoutSeconds = 180;
+constexpr uint32_t defaultLoginTimeoutSeconds = 180;
 
 // True if a config value holds something real: not empty, not the "unknown" default,
 // and not a "<...>" placeholder copied from the sample config.
 bool isValueSet(const std::string& value);
 
 // "http://127.0.0.1:<port>/callback"
-std::string redirectUri(unsigned short port);
+std::string redirectUri(uint16_t port);
 
 // Open the Spotify login page in the browser and wait for the redirect.
 // On success, outCode holds the authorization code to pass to spotify::exchangeAuthorizationCode().
 // Returns STM_ERR_NETWORK if the listener cannot be started (e.g. port in use), STM_ERR_AUTH if
 // the user denied access or the response failed validation, STM_ERR_TIMEOUT if nobody logged in.
-STM_ERROR requestAuthorizationCode(const std::string& clientId, unsigned short port,
-	unsigned int timeoutSeconds, std::string& outCode);
+STM_ERROR requestAuthorizationCode(const std::string& clientId, uint16_t port,
+	uint32_t timeoutSeconds, std::string& outCode);
 
 // Set refreshToken= in the [api] section of the ini file (adding the key if it is missing),
 // leaving every other line untouched. An empty token clears the value.

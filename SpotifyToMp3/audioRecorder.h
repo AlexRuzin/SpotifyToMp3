@@ -1,7 +1,7 @@
 #pragma once
 
 #include <algorithm>
-#include <cstdint>
+#include <stdint.h>
 #include <filesystem>
 #include <memory>
 

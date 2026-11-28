@@ -1,7 +1,7 @@
 #pragma once
 
 #include <atomic>
-#include <cstdint>
+#include <stdint.h>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -13,7 +13,7 @@ struct TrackTags {
 	std::string artist;
 	std::string title;
 	std::string album;
-	unsigned int year = 0;
+	uint32_t year = 0;
 };
 
 // Output formats, selected with outputFormat= in config.ini
@@ -31,8 +31,8 @@ struct AudioFormat {
 // Per-format encoder settings
 struct EncoderSettings {
 	int mp3BitrateKbps = 320;
-	unsigned int flacCompressionLevel = 5;	// 0 (fastest) to 8 (smallest)
-	unsigned int flacBitsPerSample = 24;	// 16 or 24
+	uint32_t flacCompressionLevel = 5;	// 0 (fastest) to 8 (smallest)
+	uint32_t flacBitsPerSample = 24;	// 16 or 24
 };
 
 class audioEncoder
@@ -71,6 +71,11 @@ private:
 // Parse an outputFormat= value ("mp3" or "flac", case-insensitive).
 // Returns STM_ERR_CONFIG for anything else.
 STM_ERROR parseOutputFormat(const std::string& name, OutputFormat& out);
+
+// Every supported format, e.g. to recognise finished tracks whatever format they were recorded in.
+// A new format must be added here too.
+extern const OutputFormat allOutputFormats[];
+extern const size_t allOutputFormatCount;
 
 // File extension including the dot, e.g. ".mp3"
 const char* outputFormatExtension(OutputFormat format);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdio>
+#include <stdint.h>
 #include <vector>
 
 #include <FLAC/metadata.h>
@@ -13,7 +14,7 @@ class flacEncoder : public audioEncoder
 {
 public:
 	// compressionLevel: 0 (fastest) to 8 (smallest). bitsPerSample: 16 or 24.
-	flacEncoder(unsigned int compressionLevel, unsigned int bitsPerSample);
+	flacEncoder(uint32_t compressionLevel, uint32_t bitsPerSample);
 	~flacEncoder() override;
 
 	STM_ERROR open(const std::filesystem::path& file, const AudioFormat& format, const TrackTags& tags) override;
@@ -22,10 +23,10 @@ public:
 
 private:
 	static constexpr int maxChannels = 2;
-	static constexpr unsigned int metadataBlockCount = 2;	// Vorbis comment + padding
+	static constexpr uint32_t metadataBlockCount = 2;	// Vorbis comment + padding
 
-	const unsigned int compressionLevel;
-	const unsigned int bitsPerSample;
+	const uint32_t compressionLevel;
+	const uint32_t bitsPerSample;
 
 	int channels = 0;
 	std::FILE* file = nullptr;

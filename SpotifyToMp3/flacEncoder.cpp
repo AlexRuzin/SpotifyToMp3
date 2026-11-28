@@ -1,6 +1,7 @@
 #include "flacEncoder.h"
 
 #include <cstdlib>
+#include <stdint.h>
 #include <string>
 
 #include "logger.h"
@@ -11,7 +12,7 @@ namespace {
 const char* const commentText = "https://github.com/AlexRuzin/SpotifyToMp3";
 
 // Room reserved after the tags, so they can be edited later without rewriting the file
-constexpr unsigned int paddingBytes = 1024;
+constexpr uint32_t paddingBytes = 1024;
 
 // Append NAME=value to a Vorbis comment block; empty values are skipped
 STM_ERROR addComment(FLAC__StreamMetadata* block, const char* name, const std::string& value)
@@ -56,7 +57,7 @@ std::FILE* openForWriting(const std::filesystem::path& path)
 
 }
 
-flacEncoder::flacEncoder(unsigned int compressionLevel, unsigned int bitsPerSample) :
+flacEncoder::flacEncoder(uint32_t compressionLevel, uint32_t bitsPerSample) :
 	compressionLevel(compressionLevel),
 	bitsPerSample(bitsPerSample)
 {
@@ -234,7 +235,7 @@ STM_ERROR flacEncoder::buildMetadata(const TrackTags& tags)
 
 void flacEncoder::freeMetadata()
 {
-	for (unsigned int i = 0; i < metadataBlockCount; i++) {
+	for (uint32_t i = 0; i < metadataBlockCount; i++) {
 		if (metadata[i]) {
 			FLAC__metadata_object_delete(metadata[i]);
 			metadata[i] = nullptr;

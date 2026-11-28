@@ -3,6 +3,7 @@
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <stdint.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -18,10 +19,10 @@ public:
 		std::string		id;
 		std::string		artistName;
 		std::string		trackName;
-		unsigned int	duration = 0; // ms
+		uint32_t	duration = 0; // ms
 		std::string		album;
-		unsigned int	year = 0;
-		unsigned int	trackNumber = 0;
+		uint32_t	year = 0;
+		uint32_t	trackNumber = 0;
 		std::string		genre;
 	};
 
@@ -30,7 +31,7 @@ public:
 		std::string owner;
 		std::string id;
 		std::string URI;
-		unsigned int numOfTracks = 0;
+		uint32_t numOfTracks = 0;
 	};
 
 	// Called with the new refresh token whenever Spotify issues one (login, or a rotated token on refresh).
@@ -38,8 +39,8 @@ public:
 	typedef std::function<void(const std::string&)> RefreshTokenCallback;
 
 	// accessRefreshRate is in minutes
-	spotify(std::string clientId, std::string clientSecret, unsigned int accessRefreshRate);
-	spotify(std::string clientId, std::string clientSecret, std::string refreshToken, unsigned int accessRefreshRate);
+	spotify(std::string clientId, std::string clientSecret, uint32_t accessRefreshRate);
+	spotify(std::string clientId, std::string clientSecret, std::string refreshToken, uint32_t accessRefreshRate);
 	~spotify();
 
 	spotify(const spotify&) = delete;
@@ -78,7 +79,7 @@ public:
 	STM_ERROR searchPlaylist(const std::string& playlist, const std::string& owner);
 
 	// Enumerate all tracks in a playlist into the track list
-	STM_ERROR enumTracksPlaylist(const std::string& playlistId, unsigned int numOfTracks);
+	STM_ERROR enumTracksPlaylist(const std::string& playlistId, uint32_t numOfTracks);
 
 	// Select the Spotify Connect device to play on. Returns STM_ERR_NOT_FOUND if it is not available.
 	STM_ERROR setPrimaryDevice(const std::string& deviceName);
@@ -107,7 +108,7 @@ public:
 		bool isActive = false;
 		bool isPrivateSession = false;
 		bool isRestricted = false;
-		unsigned int volumePercent = 0;
+		uint32_t volumePercent = 0;
 	};
 
 	// List the Spotify Connect devices that are online right now
@@ -119,7 +120,7 @@ private:
 	const std::string clientSecret;
 	std::string refreshToken;	// guarded by apiSync; Spotify may rotate it on refresh
 	RefreshTokenCallback refreshTokenCallback;
-	const unsigned int accessTokenRefreshRate;
+	const uint32_t accessTokenRefreshRate;
 
 	std::string accessToken;
 	std::string primaryDeviceId;

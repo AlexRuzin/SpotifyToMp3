@@ -2,10 +2,9 @@
 #pragma once
 
 #include <cstddef>
+#include <stdint.h>
 #include <string>
 #include <vector>
 
-typedef unsigned char BYTE;
-
-std::string base64_encode(const BYTE* buf, size_t bufLen);
-std::vector<BYTE> base64_decode(const std::string& encoded);
+std::string base64_encode(const uint8_t* buf, size_t bufLen);
+std::vector<uint8_t> base64_decode(const std::string& encoded);

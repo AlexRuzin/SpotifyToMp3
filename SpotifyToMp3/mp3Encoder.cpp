@@ -1,5 +1,6 @@
 #include "mp3Encoder.h"
 
+#include <stdint.h>
 #include <string>
 
 #include "logger.h"
@@ -13,15 +14,15 @@ const char* const commentText = "https://github.com/AlexRuzin/SpotifyToMp3";
 constexpr size_t initialBufferBytes = 1024 * 128;
 
 // UTF-16 text the way LAME wants it: byte order mark first, null-terminated
-std::vector<unsigned short> toLameUtf16(const std::string& utf8)
+std::vector<uint16_t> toLameUtf16(const std::string& utf8)
 {
 	const std::wstring wide = shared::utf8ToWide(utf8);
 
-	std::vector<unsigned short> out;
+	std::vector<uint16_t> out;
 	out.reserve(wide.size() + 2);
 	out.push_back(0xFEFF);
 	for (std::wstring::const_iterator i = wide.begin(); i != wide.end(); ++i) {
-		out.push_back(static_cast<unsigned short>(*i));
+		out.push_back(static_cast<uint16_t>(*i));
 	}
 
 	out.push_back(0);
@@ -36,7 +37,7 @@ void setTextFrame(lame_global_flags* flags, const char* frameId, const std::stri
 		return;
 	}
 
-	const std::vector<unsigned short> text = toLameUtf16(utf8);
+	const std::vector<uint16_t> text = toLameUtf16(utf8);
 	const int rc = id3tag_set_textinfo_utf16(flags, frameId, text.data());
 	if (rc != 0) {
 		logger::warn("Could not set ID3 ", frameId, " tag (", rc, ")");

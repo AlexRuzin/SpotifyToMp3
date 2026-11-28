@@ -7,6 +7,7 @@
 #include <iterator>
 #include <map>
 #include <sstream>
+#include <stdint.h>
 #include <system_error>
 #include <vector>
 
@@ -49,7 +50,7 @@ constexpr size_t maxRequestBytes = 16384;
 constexpr DWORD clientReadTimeoutMs = 5000;
 
 // After responding, how long to wait for the browser to close its side of the connection
-constexpr unsigned int closeDrainTimeoutMs = 2000;
+constexpr uint32_t closeDrainTimeoutMs = 2000;
 
 typedef std::map<std::string, std::string> QueryMap;
 
@@ -120,12 +121,12 @@ private:
 std::string trim(const std::string& s)
 {
 	size_t start = 0;
-	while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) {
+	while (start < s.size() && std::isspace(static_cast<uint8_t>(s[start]))) {
 		start++;
 	}
 
 	size_t end = s.size();
-	while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) {
+	while (end > start && std::isspace(static_cast<uint8_t>(s[end - 1]))) {
 		end--;
 	}
 
@@ -135,7 +136,7 @@ std::string trim(const std::string& s)
 std::string toLower(std::string s)
 {
 	for (std::string::iterator i = s.begin(); i != s.end(); ++i) {
-		*i = static_cast<char>(std::tolower(static_cast<unsigned char>(*i)));
+		*i = static_cast<char>(std::tolower(static_cast<uint8_t>(*i)));
 	}
 
 	return s;
@@ -143,7 +144,7 @@ std::string toLower(std::string s)
 
 STM_ERROR randomState(std::string& out)
 {
-	unsigned char bytes[16];
+	uint8_t bytes[16];
 	const NTSTATUS status = BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
 	if (!BCRYPT_SUCCESS(status)) {
 		logger::error("BCryptGenRandom failed: ", status);
@@ -280,7 +281,7 @@ void sendHtml(SOCKET client, const std::string& status, const std::string& messa
 	shutdownGracefully(client);
 }
 
-STM_ERROR waitForCallback(SOCKET listener, unsigned int timeoutSeconds, QueryMap& outQuery)
+STM_ERROR waitForCallback(SOCKET listener, uint32_t timeoutSeconds, QueryMap& outQuery)
 {
 	const std::chrono::steady_clock::time_point deadline =
 		std::chrono::steady_clock::now() + std::chrono::seconds(timeoutSeconds);
@@ -363,13 +364,13 @@ bool oauth::isValueSet(const std::string& value)
 	return !v.empty() && v != "unknown" && v[0] != '<';
 }
 
-std::string oauth::redirectUri(unsigned short port)
+std::string oauth::redirectUri(uint16_t port)
 {
 	return "http://127.0.0.1:" + std::to_string(port) + "/callback";
 }
 
-STM_ERROR oauth::requestAuthorizationCode(const std::string& clientId, unsigned short port,
-	unsigned int timeoutSeconds, std::string& outCode)
+STM_ERROR oauth::requestAuthorizationCode(const std::string& clientId, uint16_t port,
+	uint32_t timeoutSeconds, std::string& outCode)
 {
 	outCode.clear();
 	if (!isValueSet(clientId) || port == 0) {

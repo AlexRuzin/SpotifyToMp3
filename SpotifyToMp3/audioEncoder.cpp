@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <new>
+#include <stdint.h>
 
 #include "flacEncoder.h"
 #include "logger.h"
@@ -31,7 +32,7 @@ STM_ERROR parseOutputFormat(const std::string& name, OutputFormat& out)
 {
 	std::string lower = name;
 	for (std::string::iterator i = lower.begin(); i != lower.end(); ++i) {
-		*i = static_cast<char>(std::tolower(static_cast<unsigned char>(*i)));
+		*i = static_cast<char>(std::tolower(static_cast<uint8_t>(*i)));
 	}
 
 	if (lower == "mp3") {
@@ -50,6 +51,9 @@ STM_ERROR parseOutputFormat(const std::string& name, OutputFormat& out)
 
 	return STM_ERR_CONFIG;
 }
+
+const OutputFormat allOutputFormats[] = { OutputFormat::Mp3, OutputFormat::Flac };
+const size_t allOutputFormatCount = sizeof(allOutputFormats) / sizeof(allOutputFormats[0]);
 
 const char* outputFormatExtension(OutputFormat format)
 {

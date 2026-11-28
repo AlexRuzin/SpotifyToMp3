@@ -11,7 +11,10 @@ Press **Ctrl+C** to stop. During a recording, the app pauses Spotify, deletes th
 
 Each track is recorded to ```<name>.mp3.part``` (or ```.flac.part```) and only renamed to its real name once it is finished, so a file with the normal extension is always a complete track, even after a crash. Leftover ```.part``` files are deleted on the next run.
 
-To continue, just run the app again with the same playlist. With ```resume=true``` (the default) it finds the last finished track in the playlist folder and starts with the one after it. When every track is already there, it says so and exits. Resume only looks for files in the current ```outputFormat```, and ```playlistTrackOffset``` above 0 overrides it.
+To continue, just run the app again with the same playlist. With ```resume=true``` (the default) it checks every track against the playlist folder: tracks that already have a finished file are skipped and only the missing ones are recorded. This also works when songs were added to the playlist since the last run, wherever they were inserted; the track list printed before recording marks each one ```[have]``` or ```[new]```. When every track is already there, it says so and exits. A track counts as finished in any format, so you can switch ```outputFormat``` between runs and the folder keeps accumulating (new tracks use the new format). While ```resume=true```, the playlist folder is never deleted; to start a playlist over, set ```resume=false``` (with ```cleanPlaylistFolder=true``` to delete the old recordings first) or delete its folder yourself. ```playlistTrackOffset``` above 0 overrides resume.
+
+### Network errors
+Spotify requests that fail for a reason that usually goes away on its own are retried. That covers DNS failures, connection drops, timeouts, HTTP 429 (rate limited) and HTTP 5xx. The waits are 2, 4, 8, 16, 30 and 30 seconds, about a minute and a half in total, and a ```Retry-After``` from Spotify is honored. Each retry is logged with the request and curl's detail, for example ```CURL error 6 (Could not resolve host: api.spotify.com) from PUT https://api.spotify.com/v1/me/player/pause?device_id=...; retry 1/6 in 2s```. Any other HTTP error is logged once with its status and response body. If the background token refresh still fails after its retries, it tries again every minute while the current access token is valid, and only stops the app when the token is about to expire.
 
 ### Choosing devices
 Two different devices are involved:
@@ -168,12 +171,14 @@ flacBitDepth=24
 # holding config.ini; an absolute path such as D:\Music\Spotify is used as-is. Default ./playlists
 outputDirectory=./playlists
 
-# Continue an interrupted playlist: if the playlist folder already has finished tracks, start after
-# the last one instead of starting over (playlistTrackOffset > 0 overrides this). Default true
+# Skip tracks that are already recorded: every track with a finished file in the playlist folder (in
+# any format, so switching mp3/flac keeps them) is skipped, and only new or missing tracks are recorded.
+# Running a playlist again picks up songs added since the last run. playlistTrackOffset > 0 overrides this.
+# Set to false to record the whole playlist again. Default true
 resume=true
 
-# Delete the playlist's folder (and any earlier recordings in it) before recording from track 0,
-# when there is nothing to resume. Set to false to keep existing files; same-named tracks are still overwritten. Default true
+# Only with resume=false: delete the playlist's folder (and all earlier recordings in it) before
+# recording from track 0. With resume=true the folder is never deleted. Default true
 cleanPlaylistFolder=true
 
 # Pause before each track in milliseconds, so the audio device and Spotify settle (0-60000, default 3000)

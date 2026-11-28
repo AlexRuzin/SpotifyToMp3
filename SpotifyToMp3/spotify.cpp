@@ -1,14 +1,18 @@
 #include "spotify.h"
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <memory>
+#include <stdint.h>
+#include <thread>
 
 #include <curl/curl.h>
 #include <rapidjson/document.h>
 
 #include "base64.h"
+#include "interrupt.h"
 #include "logger.h"
 #include "shared.h"
 
@@ -18,13 +22,148 @@ const std::string accountsApi = "https://accounts.spotify.com/api/token";
 const std::string webApi = "https://api.spotify.com/v1";
 
 // Used when the config does not specify a refresh interval. Access tokens expire after 60 minutes.
-constexpr unsigned int defaultRefreshRateMinutes = 30;
+constexpr uint32_t defaultRefreshRateMinutes = 30;
 
 size_t writeCallback(void* contents, size_t size, size_t nmemb, void* userp)
 {
 	static_cast<std::string*>(userp)->append(static_cast<char*>(contents), size * nmemb);
 
 	return size * nmemb;
+}
+
+// --- HTTP retry policy ---
+
+// Delay before each retry of a failed request, in seconds. A request is tried once plus once per entry,
+// so a network outage of about a minute and a half (DNS hiccup, Wi-Fi reconnect) is ridden out.
+const uint32_t retryDelaysSeconds[] = { 2, 4, 8, 16, 30, 30 };
+const size_t retryCount = sizeof(retryDelaysSeconds) / sizeof(retryDelaysSeconds[0]);
+
+// Longest Retry-After (HTTP 429) that is honored, in seconds
+constexpr uint32_t maxRetryAfterSeconds = 60;
+
+constexpr long connectTimeoutSeconds = 15;
+constexpr long requestTimeoutSeconds = 30;
+
+// Longest part of an error response body that is logged
+constexpr size_t maxLoggedBodyLength = 500;
+
+// Transport errors that can go away on their own, so the request is worth sending again
+bool isTransientCurlError(CURLcode rc)
+{
+	switch (rc) {
+	case CURLE_COULDNT_RESOLVE_PROXY:
+	case CURLE_COULDNT_RESOLVE_HOST:
+	case CURLE_COULDNT_CONNECT:
+	case CURLE_OPERATION_TIMEDOUT:
+	case CURLE_SSL_CONNECT_ERROR:
+	case CURLE_GOT_NOTHING:
+	case CURLE_SEND_ERROR:
+	case CURLE_RECV_ERROR:
+	case CURLE_PARTIAL_FILE:
+	case CURLE_HTTP2:
+	case CURLE_HTTP2_STREAM:
+		return true;
+	default:
+		return false;
+	}
+}
+
+// Rate limiting and server-side failures that Spotify recovers from
+bool isTransientHttpStatus(long status)
+{
+	return status == 429 || status == 500 || status == 502 || status == 503 || status == 504;
+}
+
+std::string truncateForLog(const std::string& text)
+{
+	if (text.size() <= maxLoggedBodyLength) {
+		return text;
+	}
+
+	return text.substr(0, maxLoggedBodyLength) + "... (" + std::to_string(text.size()) + " bytes)";
+}
+
+// Sleep in short slices; returns false early if the user pressed Ctrl+C
+bool sleepUnlessInterrupted(uint32_t seconds)
+{
+	const uint32_t sliceMs = 100;
+	for (uint32_t slept = 0; slept < seconds * 1000; slept += sliceMs) {
+		if (interrupt::requested()) {
+			return false;
+		}
+
+		std::this_thread::sleep_for(std::chrono::milliseconds(sliceMs));
+	}
+
+	return !interrupt::requested();
+}
+
+struct HTTP_ATTEMPT {
+	CURLcode curlCode = CURLE_OK;
+	std::string curlDetail;		// curl's detailed message, e.g. "Could not resolve host: api.spotify.com"
+	long httpStatus = 0;
+	uint32_t retryAfterSeconds = 0;
+};
+
+// Send one HTTP request. `attempt` describes the outcome; the return value is STM_ERR_NETWORK
+// only when the request could not be set up or sent at all.
+STM_ERROR performOnce(const std::string& verb, const std::string& url, const std::vector<std::string>& headers,
+	const std::string* body, std::string& response, HTTP_ATTEMPT& attempt)
+{
+	response.clear();
+	attempt = HTTP_ATTEMPT();
+
+	std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), &curl_easy_cleanup);
+	if (!curl) {
+		logger::error("Failed to initialize CURL");
+
+		return STM_ERR_NETWORK;
+	}
+
+	struct curl_slist* rawHeaders = nullptr;
+	for (std::vector<std::string>::const_iterator i = headers.begin(); i != headers.end(); ++i) {
+		rawHeaders = curl_slist_append(rawHeaders, i->c_str());
+	}
+
+	std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headerList(rawHeaders, &curl_slist_free_all);
+
+	char errorBuffer[CURL_ERROR_SIZE] = { 0 };
+	curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+	curl_easy_setopt(curl.get(), CURLOPT_ERRORBUFFER, errorBuffer);
+	curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
+	curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, connectTimeoutSeconds);
+	curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, requestTimeoutSeconds);
+	curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYPEER, 0L);
+	curl_easy_setopt(curl.get(), CURLOPT_CUSTOMREQUEST, verb.c_str());
+	curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, writeCallback);
+	curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &response);
+	if (headerList) {
+		curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headerList.get());
+	}
+
+	// Non-GET requests always carry a body (possibly empty) so that a Content-Length header is sent
+	static const std::string emptyBody;
+	if (body || verb != "GET") {
+		const std::string& data = body ? *body : emptyBody;
+		curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE, static_cast<long>(data.size()));
+		curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, data.c_str());
+	}
+
+	attempt.curlCode = curl_easy_perform(curl.get());
+	if (attempt.curlCode != CURLE_OK) {
+		attempt.curlDetail = errorBuffer[0] != '\0' ? std::string(errorBuffer) : std::string(curl_easy_strerror(attempt.curlCode));
+
+		return STM_OK;
+	}
+
+	curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &attempt.httpStatus);
+
+	curl_off_t retryAfter = 0;
+	if (curl_easy_getinfo(curl.get(), CURLINFO_RETRY_AFTER, &retryAfter) == CURLE_OK && retryAfter > 0) {
+		attempt.retryAfterSeconds = static_cast<uint32_t>(std::min<curl_off_t>(retryAfter, maxRetryAfterSeconds));
+	}
+
+	return STM_OK;
 }
 
 // --- JSON helpers: tolerate missing / null fields instead of crashing ---
@@ -47,7 +186,7 @@ std::string getString(const rapidjson::Value& v, const char* key, const std::str
 	return (m && m->IsString()) ? m->GetString() : def;
 }
 
-unsigned int getUint(const rapidjson::Value& v, const char* key, unsigned int def = 0)
+uint32_t getUint(const rapidjson::Value& v, const char* key, uint32_t def = 0)
 {
 	const rapidjson::Value* m = member(v, key);
 
@@ -129,19 +268,19 @@ spotify::PLAYLIST parsePlaylist(const rapidjson::Value& v)
 }
 
 // Extract the leading 4-digit year from an ISO date ("2020-01-31T..."), or 0
-unsigned int parseYear(const std::string& date)
+uint32_t parseYear(const std::string& date)
 {
 	if (date.size() < 4) {
 		return 0;
 	}
 
-	unsigned int year = 0;
+	uint32_t year = 0;
 	for (size_t i = 0; i < 4; i++) {
-		if (!std::isdigit(static_cast<unsigned char>(date[i]))) {
+		if (!std::isdigit(static_cast<uint8_t>(date[i]))) {
 			return 0;
 		}
 
-		year = year * 10 + static_cast<unsigned int>(date[i] - '0');
+		year = year * 10 + static_cast<uint32_t>(date[i] - '0');
 	}
 
 	return year;
@@ -149,12 +288,12 @@ unsigned int parseYear(const std::string& date)
 
 }
 
-spotify::spotify(std::string clientId, std::string clientSecret, unsigned int accessRefreshRate) :
+spotify::spotify(std::string clientId, std::string clientSecret, uint32_t accessRefreshRate) :
 	spotify(std::move(clientId), std::move(clientSecret), "", accessRefreshRate)
 {
 }
 
-spotify::spotify(std::string clientId, std::string clientSecret, std::string refreshToken, unsigned int accessRefreshRate) :
+spotify::spotify(std::string clientId, std::string clientSecret, std::string refreshToken, uint32_t accessRefreshRate) :
 	clientId(std::move(clientId)),
 	clientSecret(std::move(clientSecret)),
 	refreshToken(std::move(refreshToken)),
@@ -179,47 +318,59 @@ spotify::~spotify()
 STM_ERROR spotify::request(const std::string& verb, const std::string& url,
 	const std::vector<std::string>& headers, const std::string* body, std::string& response)
 {
-	response.clear();
+	for (size_t retry = 0; ; retry++) {
+		HTTP_ATTEMPT attempt;
+		const STM_ERROR err = performOnce(verb, url, headers, body, response, attempt);
+		if (err != STM_OK) {
+			return err;
+		}
 
-	std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), &curl_easy_cleanup);
-	if (!curl) {
-		logger::error("Failed to initialize CURL");
+		const bool transportFailed = attempt.curlCode != CURLE_OK;
+		const bool transient = transportFailed ? isTransientCurlError(attempt.curlCode)
+			: isTransientHttpStatus(attempt.httpStatus);
+		const bool httpFailed = !transportFailed && attempt.httpStatus >= 400;
 
-		return STM_ERR_NETWORK;
+		if (!transportFailed && !transient) {
+			// Not retried: the caller sees the body and reports Spotify's error message
+			if (httpFailed) {
+				logger::warn("HTTP ", attempt.httpStatus, " from ", verb, " ", url, ": ", truncateForLog(response));
+			}
+
+			if (retry > 0) {
+				logger::info("Request succeeded after ", retry, retry == 1 ? " retry: " : " retries: ", verb, " ", url);
+			}
+
+			return STM_OK;
+		}
+
+		const std::string problem = transportFailed
+			? "CURL error " + std::to_string(static_cast<uint32_t>(attempt.curlCode)) + " (" + attempt.curlDetail + ")"
+			: "HTTP " + std::to_string(attempt.httpStatus);
+
+		if (!transient || retry >= retryCount) {
+			logger::error(problem, " from ", verb, " ", url, transient ? "; giving up after " + std::to_string(retry) + " retries" : "");
+			if (httpFailed) {
+				logger::error("Response: ", truncateForLog(response));
+
+				// Spotify's error body is still returned to the caller
+				return STM_OK;
+			}
+
+			return STM_ERR_NETWORK;
+		}
+
+		uint32_t delay = retryDelaysSeconds[retry];
+		if (attempt.retryAfterSeconds > delay) {
+			delay = attempt.retryAfterSeconds;
+		}
+
+		logger::warn(problem, " from ", verb, " ", url, "; retry ", retry + 1, "/", retryCount, " in ", delay, "s");
+		if (!sleepUnlessInterrupted(delay)) {
+			logger::error("Stopped retrying ", verb, " ", url, " (Ctrl+C)");
+
+			return STM_ERR_NETWORK;
+		}
 	}
-
-	struct curl_slist* rawHeaders = nullptr;
-	for (std::vector<std::string>::const_iterator i = headers.begin(); i != headers.end(); ++i) {
-		rawHeaders = curl_slist_append(rawHeaders, i->c_str());
-	}
-
-	std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headerList(rawHeaders, &curl_slist_free_all);
-
-	curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
-	curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYPEER, 0L);
-	curl_easy_setopt(curl.get(), CURLOPT_CUSTOMREQUEST, verb.c_str());
-	curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, writeCallback);
-	curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &response);
-	if (headerList) {
-		curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headerList.get());
-	}
-
-	// Non-GET requests always carry a body (possibly empty) so that a Content-Length header is sent
-	static const std::string emptyBody;
-	if (body || verb != "GET") {
-		const std::string& data = body ? *body : emptyBody;
-		curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE, static_cast<long>(data.size()));
-		curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, data.c_str());
-	}
-
-	const CURLcode rc = curl_easy_perform(curl.get());
-	if (rc != CURLE_OK) {
-		logger::error("CURL error: ", curl_easy_strerror(rc));
-
-		return STM_ERR_NETWORK;
-	}
-
-	return STM_OK;
 }
 
 STM_ERROR spotify::authedRequest(const std::string& verb, const std::string& url,
@@ -280,17 +431,38 @@ void spotify::refreshTokenLoop()
 {
 	const std::chrono::minutes interval(accessTokenRefreshRate);
 
+	// Access tokens last 60 minutes. After a network failure, keep trying every minute while the
+	// current token is still usable, with a few minutes to spare
+	const std::chrono::minutes retryInterval(1);
+	const std::chrono::minutes giveUpAfter(55);
+
+	// startAccessTokenRefresh() obtained a token just before starting this thread
+	std::chrono::steady_clock::time_point lastRefresh = std::chrono::steady_clock::now();
+	std::chrono::minutes wait = interval;
+
 	std::unique_lock<std::mutex> lock(stopMutex);
-	while (!stopCv.wait_for(lock, interval, [this] { return stopRequested; })) {
+	while (!stopCv.wait_for(lock, wait, [this] { return stopRequested; })) {
 		lock.unlock();
 
 		const STM_ERROR err = authRefreshToken();
-		if (err != STM_OK) {
-			logger::error("Error in refreshing token: ", stmErrorString(err));
-			std::_Exit(1);
+		const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+		if (err == STM_OK) {
+			lastRefresh = now;
+			wait = interval;
+			logger::info("Access token refreshed");
+		}
+		else {
+			const std::chrono::minutes sinceRefresh = std::chrono::duration_cast<std::chrono::minutes>(now - lastRefresh);
+			if (err != STM_ERR_NETWORK || sinceRefresh >= giveUpAfter) {
+				logger::error("Error in refreshing token: ", stmErrorString(err));
+				std::_Exit(1);
+			}
+
+			logger::warn("Error in refreshing token: ", stmErrorString(err), "; trying again in 1 minute (last refresh ",
+				sinceRefresh.count(), " minutes ago)");
+			wait = retryInterval;
 		}
 
-		logger::info("Access token refreshed");
 		lock.lock();
 	}
 }
@@ -360,7 +532,7 @@ STM_ERROR spotify::exchangeAuthorizationCode(const std::string& code, const std:
 
 	const std::string raw = clientId + ":" + clientSecret;
 	const std::string authHeader = "Authorization: Basic " +
-		base64_encode(reinterpret_cast<const BYTE*>(raw.data()), raw.size());
+		base64_encode(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
 	std::string postData;
 	STM_ERROR err = shared::buildQuery({
 		{ "grant_type", "authorization_code" },
@@ -404,7 +576,7 @@ STM_ERROR spotify::obtainAccessToken()
 
 	const std::string raw = clientId + ":" + clientSecret;
 	const std::string authHeader = "Authorization: Basic " +
-		base64_encode(reinterpret_cast<const BYTE*>(raw.data()), raw.size());
+		base64_encode(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
 	const std::string postData = "grant_type=client_credentials";
 
 	std::string response;
@@ -582,11 +754,11 @@ STM_ERROR spotify::getPlaylistDetails(const std::string& playlistId, PLAYLIST& o
 	return STM_OK;
 }
 
-STM_ERROR spotify::enumTracksPlaylist(const std::string& playlistId, unsigned int numOfTracks)
+STM_ERROR spotify::enumTracksPlaylist(const std::string& playlistId, uint32_t numOfTracks)
 {
 	std::lock_guard<std::mutex> lock(apiSync);
 
-	unsigned int offset = 0;
+	uint32_t offset = 0;
 	while (offset < numOfTracks) {
 		rapidjson::Document doc;
 		const STM_ERROR err = getJson(webApi + "/playlists/" + playlistId + "/tracks?offset=" + std::to_string(offset), doc);

@@ -51,7 +51,7 @@ defaultAudioDevice=CABLE Output
 
 # ---- Output ----
 # Recording format: mp3 (default) or flac
-outputFormat=mp3
+outputFormat=flac
 
 # MP3 bitrate in kbps: 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256 or 320 (default)
 mp3Bitrate=320
@@ -66,12 +66,14 @@ flacBitDepth=24
 # holding config.ini; an absolute path such as D:\Music\Spotify is used as-is. Default ./playlists
 outputDirectory=./playlists
 
-# Continue an interrupted playlist: if the playlist folder already has finished tracks, start after
-# the last one instead of starting over (playlistTrackOffset > 0 overrides this). Default true
+# Skip tracks that are already recorded: every track with a finished file in the playlist folder (in
+# any format, so switching mp3/flac keeps them) is skipped, and only new or missing tracks are recorded.
+# Running a playlist again picks up songs added since the last run. playlistTrackOffset > 0 overrides this.
+# Set to false to record the whole playlist again. Default true
 resume=true
 
-# Delete the playlist's folder (and any earlier recordings in it) before recording from track 0,
-# when there is nothing to resume. Set to false to keep existing files; same-named tracks are still overwritten. Default true
+# Only with resume=false: delete the playlist's folder (and all earlier recordings in it) before
+# recording from track 0. With resume=true the folder is never deleted. Default true
 cleanPlaylistFolder=true
 
 # Pause before each track in milliseconds, so the audio device and Spotify settle (0-60000, default 3000)

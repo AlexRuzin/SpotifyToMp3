@@ -2,27 +2,28 @@
 #pragma once
 
 #include <chrono>
+#include <stdint.h>
 #include <string>
 
 #include "logger.h"
 
 class ProgressBar {
 private:
-	unsigned int ticks = 0;
+	uint32_t ticks = 0;
 
-	const unsigned int total_ticks;
-	const unsigned int bar_width;
+	const uint32_t total_ticks;
+	const uint32_t bar_width;
 	const char complete_char = '=';
 	const char incomplete_char = ' ';
 	const std::chrono::steady_clock::time_point start_time = std::chrono::steady_clock::now();
 
 public:
-	ProgressBar(unsigned int total, unsigned int width, char complete, char incomplete) :
+	ProgressBar(uint32_t total, uint32_t width, char complete, char incomplete) :
 		total_ticks{ total }, bar_width{ width }, complete_char{ complete }, incomplete_char{ incomplete } {}
 
-	ProgressBar(unsigned int total, unsigned int width) : total_ticks{ total }, bar_width{ width } {}
+	ProgressBar(uint32_t total, uint32_t width) : total_ticks{ total }, bar_width{ width } {}
 
-	unsigned int operator++()
+	uint32_t operator++()
 	{
 		return ++ticks;
 	}
@@ -30,14 +31,14 @@ public:
 	void display() const
 	{
 		const float progress = total_ticks ? static_cast<float>(ticks) / total_ticks : 1.0f;
-		const unsigned int pos = static_cast<unsigned int>(bar_width * progress);
+		const uint32_t pos = static_cast<uint32_t>(bar_width * progress);
 
 		const std::chrono::milliseconds::rep elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
 			std::chrono::steady_clock::now() - start_time).count();
 
 		std::string bar;
 		bar.reserve(bar_width);
-		for (unsigned int i = 0; i < bar_width; ++i) {
+		for (uint32_t i = 0; i < bar_width; ++i) {
 			if (i < pos) {
 				bar += complete_char;
 			}

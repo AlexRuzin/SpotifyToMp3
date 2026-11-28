@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <stdint.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -71,19 +72,19 @@ struct Config {
 
 	std::string playlist;
 	std::string author;
-	unsigned int playlistOffset = 0;
+	uint32_t playlistOffset = 0;
 
 	std::string defaultAudioDevice;
 
-	unsigned int accessTokenRefresh = 0; // minutes
+	uint32_t accessTokenRefresh = 0; // minutes
 
 	// Loopback port for the browser login redirect (http://127.0.0.1:<port>/callback)
-	unsigned short redirectPort = oauth::defaultRedirectPort;
+	uint16_t redirectPort = oauth::defaultRedirectPort;
 
 	TokenStorage tokenStorage = TokenStorage::CredentialManager;
 
 	// Seconds to wait for the browser login
-	unsigned int loginTimeoutSeconds = oauth::defaultLoginTimeoutSeconds;
+	uint32_t loginTimeoutSeconds = oauth::defaultLoginTimeoutSeconds;
 
 	// Recording format; see audioEncoder.h
 	OutputFormat outputFormat = OutputFormat::Mp3;
@@ -99,13 +100,13 @@ struct Config {
 	bool cleanPlaylistFolder = true;
 
 	// Pause before each track, so the audio device and Spotify client can settle
-	unsigned int trackDelayMs = 3000;
+	uint32_t trackDelayMs = 3000;
 
 	logger::Level logLevel = logger::Level::Info;
 	bool logTimestamps = false;
 };
 
-void sleepMs(unsigned int ms)
+void sleepMs(uint32_t ms)
 {
 	std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
@@ -181,7 +182,7 @@ STM_ERROR readBool(const INIReader& reader, const std::string& sec, const char* 
 {
 	std::string text = reader.GetString(sec, key, "");
 	for (std::string::iterator i = text.begin(); i != text.end(); ++i) {
-		*i = static_cast<char>(std::tolower(static_cast<unsigned char>(*i)));
+		*i = static_cast<char>(std::tolower(static_cast<uint8_t>(*i)));
 	}
 
 	if (text.empty()) {
@@ -295,7 +296,7 @@ STM_ERROR processIni(const std::filesystem::path& filename, Config& cfg)
 		return err;
 	}
 
-	cfg.playlistOffset = static_cast<unsigned int>(value);
+	cfg.playlistOffset = static_cast<uint32_t>(value);
 
 	// Access tokens expire after 60 minutes, so refresh before that; 0 uses the built-in default
 	err = readInt(reader, sec, "accessTokenRefresh", 0, 0, 59, value);
@@ -303,21 +304,21 @@ STM_ERROR processIni(const std::filesystem::path& filename, Config& cfg)
 		return err;
 	}
 
-	cfg.accessTokenRefresh = static_cast<unsigned int>(value);
+	cfg.accessTokenRefresh = static_cast<uint32_t>(value);
 
 	err = readInt(reader, sec, "redirectPort", oauth::defaultRedirectPort, 1, 65535, value);
 	if (err != STM_OK) {
 		return err;
 	}
 
-	cfg.redirectPort = static_cast<unsigned short>(value);
+	cfg.redirectPort = static_cast<uint16_t>(value);
 
 	err = readInt(reader, sec, "loginTimeout", oauth::defaultLoginTimeoutSeconds, 30, 3600, value);
 	if (err != STM_OK) {
 		return err;
 	}
 
-	cfg.loginTimeoutSeconds = static_cast<unsigned int>(value);
+	cfg.loginTimeoutSeconds = static_cast<uint32_t>(value);
 
 	const std::string storage = reader.GetString(sec, "tokenStorage", "credman");
 	if (storage == "credman") {
@@ -358,7 +359,7 @@ STM_ERROR processIni(const std::filesystem::path& filename, Config& cfg)
 		return err;
 	}
 
-	cfg.encoderSettings.flacCompressionLevel = static_cast<unsigned int>(value);
+	cfg.encoderSettings.flacCompressionLevel = static_cast<uint32_t>(value);
 
 	err = readInt(reader, sec, "flacBitDepth", cfg.encoderSettings.flacBitsPerSample, 16, 24, value);
 	if (err != STM_OK) {
@@ -371,7 +372,7 @@ STM_ERROR processIni(const std::filesystem::path& filename, Config& cfg)
 		return STM_ERR_CONFIG;
 	}
 
-	cfg.encoderSettings.flacBitsPerSample = static_cast<unsigned int>(value);
+	cfg.encoderSettings.flacBitsPerSample = static_cast<uint32_t>(value);
 
 	// UTF-8 in the ini, so folder names in any language work. Relative paths are resolved against
 	// config.ini's folder rather than the working directory, which changes with how the app is started
@@ -402,7 +403,7 @@ STM_ERROR processIni(const std::filesystem::path& filename, Config& cfg)
 		return err;
 	}
 
-	cfg.trackDelayMs = static_cast<unsigned int>(value);
+	cfg.trackDelayMs = static_cast<uint32_t>(value);
 
 	err = parseLogLevel(reader.GetString(sec, "logLevel", "info"), cfg.logLevel);
 	if (err != STM_OK) {
@@ -523,7 +524,7 @@ std::string pad2(long long v)
 }
 
 // "m:ss"
-std::string formatTrackLength(unsigned int durationMs)
+std::string formatTrackLength(uint32_t durationMs)
 {
 	const long long totalSeconds = durationMs / 1000;
 
@@ -533,12 +534,12 @@ std::string formatTrackLength(unsigned int durationMs)
 // "Hh Mm Ss"
 std::string formatTotalTime(const std::vector<spotify::TRACK>& trackList)
 {
-	unsigned long long totalMs = 0;
+	uint64_t totalMs = 0;
 	for (std::vector<spotify::TRACK>::const_iterator i = trackList.begin(); i != trackList.end(); ++i) {
 		totalMs += i->duration;
 	}
 
-	const unsigned long long totalSeconds = totalMs / 1000;
+	const uint64_t totalSeconds = totalMs / 1000;
 
 	return std::to_string(totalSeconds / 3600) + "h " +
 		std::to_string((totalSeconds / 60) % 60) + "m " +
@@ -581,7 +582,7 @@ STM_ERROR searchConsole(spotify& s, spotify::PLAYLIST& out)
 			continue;
 		}
 
-		const unsigned long userIndex = std::strtoul(term.c_str(), nullptr, 10);
+		const uint64_t userIndex = std::strtoull(term.c_str(), nullptr, 10);
 		if (userIndex < 1 || userIndex > playlists.size()) {
 			logger::error("Invalid value");
 			continue;
@@ -593,16 +594,16 @@ STM_ERROR searchConsole(spotify& s, spotify::PLAYLIST& out)
 	}
 }
 
-bool sleepUnlessInterrupted(unsigned int ms)
+bool sleepUnlessInterrupted(uint32_t ms)
 {
-	const unsigned int slice = 100;
-	unsigned int slept = 0;
+	const uint32_t slice = 100;
+	uint32_t slept = 0;
 	while (slept < ms) {
 		if (interrupt::requested()) {
 			return false;
 		}
 
-		const unsigned int step = std::min(slice, ms - slept);
+		const uint32_t step = std::min(slice, ms - slept);
 		sleepMs(step);
 		slept += step;
 	}
@@ -610,13 +611,13 @@ bool sleepUnlessInterrupted(unsigned int ms)
 	return !interrupt::requested();
 }
 
-bool displayTrackProgress(unsigned int durationMs, spotify& s)
+bool displayTrackProgress(uint32_t durationMs, spotify& s)
 {
 	const std::unique_lock<std::mutex> apiLock = s.holdApi();
 
-	const unsigned int seconds = durationMs / 1000;
+	const uint32_t seconds = durationMs / 1000;
 	ProgressBar pb(seconds, 40);
-	for (unsigned int i = 0; i < seconds; i++) {
+	for (uint32_t i = 0; i < seconds; i++) {
 		++pb;
 		pb.display();
 		if (!sleepUnlessInterrupted(1000)) {
@@ -684,16 +685,33 @@ void removeLeftoverPartials(const std::filesystem::path& dir)
 	}
 }
 
-size_t findResumeIndex(const std::filesystem::path& dir, const std::vector<spotify::TRACK>& tracks, OutputFormat format)
+// True if the track has a finished file in any supported format, so switching outputFormat
+// between runs keeps building on the tracks already recorded
+bool isTrackRecorded(const std::filesystem::path& dir, const spotify::TRACK& track)
 {
-	for (size_t i = tracks.size(); i > 0; i--) {
+	for (size_t f = 0; f < allOutputFormatCount; f++) {
 		std::error_code ec;
-		if (std::filesystem::is_regular_file(trackFilePath(dir, tracks[i - 1], format), ec)) {
-			return i;
+		if (std::filesystem::is_regular_file(trackFilePath(dir, track, allOutputFormats[f]), ec)) {
+			return true;
 		}
 	}
 
-	return 0;
+	return false;
+}
+
+// Fills `recorded` with one flag per track: true if that track already has a finished file in `dir`
+void findRecordedTracks(const std::filesystem::path& dir, const std::vector<spotify::TRACK>& tracks,
+	std::vector<bool>& recorded)
+{
+	recorded.assign(tracks.size(), false);
+	std::error_code ec;
+	if (!std::filesystem::is_directory(dir, ec)) {
+		return;
+	}
+
+	for (size_t i = 0; i < tracks.size(); i++) {
+		recorded[i] = isTrackRecorded(dir, tracks[i]);
+	}
 }
 
 STM_ERROR recordTrack(spotify& spot, const spotify::TRACK& track, const std::filesystem::path& playlistDir,
@@ -723,13 +741,17 @@ STM_ERROR recordTrack(spotify& spot, const spotify::TRACK& track, const std::fil
 	}
 
 	const bool completed = displayTrackProgress(track.duration, spot);
+
+	// Close the file before pausing: the pause request can take a while when it has to be retried,
+	// and nothing played after the track ends should land in the recording
+	logger::info(completed ? "Gracefully closing current stream" : "Stopping the recording");
+	err = recorder.close();
+
 	const STM_ERROR pauseErr = spot.cmdPausePlayback();
 	if (pauseErr != STM_OK) {
 		logger::error("Failed to pause playback");
 	}
 
-	logger::info(completed ? "Gracefully closing current stream" : "Stopping the recording");
-	err = recorder.close();
 	if (!completed) {
 		deletePartialFile(part);
 
@@ -1050,25 +1072,36 @@ STM_ERROR run()
 	const std::filesystem::path playlistDir = cfg.outputDirectory /
 		shared::utf8ToPath(shared::sanitizeFilename(playlistName + " - " + owner));
 
-	size_t startIndex = cfg.playlistOffset;
-	std::error_code dirEc;
-	if (cfg.playlistOffset == 0 && cfg.resume && std::filesystem::is_directory(playlistDir, dirEc)) {
-		startIndex = findResumeIndex(playlistDir, trackList, cfg.outputFormat);
+	// With resume on (and no offset), every track that already has a finished file is skipped and
+	// every missing one is recorded, so tracks added to the playlist since the last run are picked up
+	// wherever they were inserted
+	const bool skipRecorded = cfg.playlistOffset == 0 && cfg.resume;
+	std::vector<bool> recorded(trackList.size(), false);
+	if (skipRecorded) {
+		findRecordedTracks(playlistDir, trackList, recorded);
 	}
 
-	if (startIndex > 0 && cfg.playlistOffset == 0) {
-		if (startIndex >= trackList.size()) {
+	std::vector<spotify::TRACK> toRecord;
+	for (size_t i = cfg.playlistOffset; i < trackList.size(); i++) {
+		if (!recorded[i]) {
+			toRecord.push_back(trackList[i]);
+		}
+	}
+
+	const size_t alreadyRecorded = trackList.size() - cfg.playlistOffset - toRecord.size();
+	if (skipRecorded && alreadyRecorded > 0) {
+		if (toRecord.empty()) {
 			logger::info("All ", trackList.size(), " tracks are already recorded in ", shared::pathToUtf8(playlistDir),
 				"; nothing to do");
 
 			return STM_OK;
 		}
 
-		const spotify::TRACK& next = trackList[startIndex];
-		logger::info("Resuming: tracks 1-", startIndex, " are already recorded, continuing with track ",
-			startIndex + 1, " of ", trackList.size(), ": ", next.artistName, " - ", next.trackName);
+		logger::info(alreadyRecorded, " of ", trackList.size(), " tracks are already recorded; ",
+			toRecord.size(), " new or missing tracks will be recorded");
 	}
-	else if (cfg.playlistOffset == 0 && cfg.cleanPlaylistFolder) {
+	else if (cfg.playlistOffset == 0 && !cfg.resume && cfg.cleanPlaylistFolder) {
+		// Only when resume is off: with resume on, existing recordings are never deleted
 		err = shared::removeDirectoryRecursive(playlistDir);
 		if (err == STM_OK) {
 			logger::info("Deleted previous recordings in: ", shared::pathToUtf8(playlistDir));
@@ -1090,16 +1123,38 @@ STM_ERROR run()
 
 	removeLeftoverPartials(playlistDir);
 
-	for (std::vector<spotify::TRACK>::const_iterator i = trackList.begin(); i != trackList.end(); ++i) {
-		logger::print(i->artistName, " - ", i->trackName, " (", i->album, ") ");
+	for (size_t i = 0; i < trackList.size(); i++) {
+		const char* status = "        ";
+		if (i < cfg.playlistOffset) {
+			status = "[skip]  ";
+		}
+		else if (recorded[i]) {
+			status = "[have]  ";
+		}
+		else if (skipRecorded && alreadyRecorded > 0) {
+			status = "[new]   ";
+		}
+
+		logger::print(status, trackList[i].artistName, " - ", trackList[i].trackName, " (", trackList[i].album, ") ");
 	}
 
 	logger::info("Total playlist play time: ", formatTotalTime(trackList));
+	if (toRecord.size() != trackList.size()) {
+		logger::info("Play time to record: ", formatTotalTime(toRecord));
+	}
+
 	sleepMs(2000);
 
-	for (size_t i = startIndex; i < trackList.size(); i++) {
-		const spotify::TRACK& track = trackList[i];
-		logger::info("Track ", i + 1, "/", trackList.size(), " Title: ", track.trackName,
+	for (size_t i = 0; i < toRecord.size(); i++) {
+		const spotify::TRACK& track = toRecord[i];
+
+		// The same artist/title can appear twice in a playlist; it maps to the same file, so record it once
+		if (skipRecorded && isTrackRecorded(playlistDir, track)) {
+			logger::info("Skipping duplicate: ", track.artistName, " - ", track.trackName);
+			continue;
+		}
+
+		logger::info("Track ", i + 1, "/", toRecord.size(), " Title: ", track.trackName,
 			" Artist: ", track.artistName, " (", track.album, ")");
 		logger::info("Track Length: ", formatTrackLength(track.duration));
 

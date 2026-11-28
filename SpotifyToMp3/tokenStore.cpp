@@ -1,6 +1,7 @@
 #include "tokenStore.h"
 
 #include <climits>
+#include <stdint.h>
 #include <vector>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -105,7 +106,7 @@ STM_ERROR tokenStore::writeRefreshToken(const std::string& clientId, const std::
 	}
 
 	std::wstring userName = credentialUserName;
-	std::vector<BYTE> blob(token.begin(), token.end());
+	std::vector<uint8_t> blob(token.begin(), token.end());
 
 	CREDENTIALW cred = {};
 	cred.Type = CRED_TYPE_GENERIC;
