@@ -13,6 +13,11 @@ Each track is recorded to ```<name>.mp3.part``` (or ```.flac.part```) and only r
 
 To continue, just run the app again with the same playlist. With ```resume=true``` (the default) it checks every track against the playlist folder: tracks that already have a finished file are skipped and only the missing ones are recorded. This also works when songs were added to the playlist since the last run, wherever they were inserted; the track list printed before recording marks each one ```[have]``` or ```[new]```. When every track is already there, it says so and exits. A track counts as finished in any format, so you can switch ```outputFormat``` between runs and the folder keeps accumulating (new tracks use the new format). While ```resume=true```, the playlist folder is never deleted; to start a playlist over, set ```resume=false``` (with ```cleanPlaylistFolder=true``` to delete the old recordings first) or delete its folder yourself. ```playlistTrackOffset``` above 0 overrides resume.
 
+### Picking up added tracks
+Recording a long playlist takes as long as playing it, and songs are often added in the meantime. When the last track is done, the app checks the playlist again. If it changed, the app lists it again and records any tracks it doesn't have yet. It repeats this until a check finds nothing new. To spot a change, it compares Spotify's playlist ```snapshot_id```, so a check of an unchanged playlist is a single request.
+
+To follow a playlist that keeps growing, set ```watchIntervalMinutes``` (for example ```30```). Once the playlist is recorded, the app stays running, checks the playlist at that interval, and records what was added, until you press Ctrl+C. A failed check (network down, Spotify closed) is logged and tried again at the next interval. Watching only adds recordings: tracks removed from the playlist keep their files.
+
 ### Network errors
 Spotify requests that fail for a reason that usually goes away on its own are retried. That covers DNS failures, connection drops, timeouts, HTTP 429 (rate limited) and HTTP 5xx. The waits are 2, 4, 8, 16, 30 and 30 seconds, about a minute and a half in total, and a ```Retry-After``` from Spotify is honored. Each retry is logged with the request and curl's detail, for example ```CURL error 6 (Could not resolve host: api.spotify.com) from PUT https://api.spotify.com/v1/me/player/pause?device_id=...; retry 1/6 in 2s```. Any other HTTP error is logged once with its status and response body. If the background token refresh still fails after its retries, it tries again every minute while the current access token is valid, and only stops the app when the token is about to expire.
 
@@ -183,6 +188,11 @@ cleanPlaylistFolder=true
 
 # Pause before each track in milliseconds, so the audio device and Spotify settle (0-60000, default 3000)
 trackDelayMs=3000
+
+# Keep running after the playlist is recorded and check it for added tracks every this many minutes,
+# recording any new ones, until Ctrl+C (1-1440). 0 = exit when done (default). Either way, the playlist
+# is checked once more right after recording, for tracks added during the run.
+watchIntervalMinutes=0
 
 # ---- Logging ----
 # debug, info (default), warn or error

@@ -31,6 +31,7 @@ public:
 		std::string owner;
 		std::string id;
 		std::string URI;
+		std::string snapshotId;	// changes whenever the playlist is edited
 		uint32_t numOfTracks = 0;
 	};
 
@@ -65,7 +66,8 @@ public:
 	// Start playback of a specific track on the primary device
 	STM_ERROR cmdResumePlaybackTrack(const std::string& trackId);
 
-	// Pause playback on the primary device
+	// Pause playback on the primary device. Playback that already stopped counts as paused.
+	// Returns STM_ERR_API if Spotify refuses for another reason
 	STM_ERROR cmdPausePlayback();
 
 	// Fetch details for a single playlist
@@ -78,7 +80,7 @@ public:
 	// Returns STM_ERR_NOT_FOUND if no playlist matches.
 	STM_ERROR searchPlaylist(const std::string& playlist, const std::string& owner);
 
-	// Enumerate all tracks in a playlist into the track list
+	// Enumerate all tracks in a playlist into the track list, replacing the previous list
 	STM_ERROR enumTracksPlaylist(const std::string& playlistId, uint32_t numOfTracks);
 
 	// Select the Spotify Connect device to play on. Returns STM_ERR_NOT_FOUND if it is not available.
@@ -148,6 +150,11 @@ private:
 	// Returns STM_ERR_NETWORK on transport errors. The caller must hold apiSync.
 	STM_ERROR request(const std::string& verb, const std::string& url,
 		const std::vector<std::string>& headers, const std::string* body, std::string& response);
+
+	// Same as request(), but HTTP error responses are not logged: `httpStatus` gets the status code
+	// (0 if no response arrived) so the caller can handle expected errors itself. The caller must hold apiSync.
+	STM_ERROR requestWithStatus(const std::string& verb, const std::string& url,
+		const std::vector<std::string>& headers, const std::string* body, std::string& response, uint32_t& httpStatus);
 
 	// Same as request(), with the bearer token attached. Returns STM_ERR_AUTH without a token.
 	STM_ERROR authedRequest(const std::string& verb, const std::string& url,

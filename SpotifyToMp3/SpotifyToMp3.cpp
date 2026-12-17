@@ -102,6 +102,9 @@ struct Config {
 	// Pause before each track, so the audio device and Spotify client can settle
 	uint32_t trackDelayMs = 3000;
 
+	// After recording, keep checking the playlist for added tracks every this many minutes (0 = off)
+	uint32_t watchIntervalMinutes = 0;
+
 	logger::Level logLevel = logger::Level::Info;
 	bool logTimestamps = false;
 };
@@ -404,6 +407,13 @@ STM_ERROR processIni(const std::filesystem::path& filename, Config& cfg)
 	}
 
 	cfg.trackDelayMs = static_cast<uint32_t>(value);
+
+	err = readInt(reader, sec, "watchIntervalMinutes", 0, 0, 1440, value);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	cfg.watchIntervalMinutes = static_cast<uint32_t>(value);
 
 	err = parseLogLevel(reader.GetString(sec, "logLevel", "info"), cfg.logLevel);
 	if (err != STM_OK) {
@@ -776,6 +786,136 @@ STM_ERROR recordTrack(spotify& spot, const spotify::TRACK& track, const std::fil
 	return pauseErr;
 }
 
+// Tracks at or after `offset` that still need recording: all of them, or with skipRecorded only those
+// without a finished file. `recorded` gets one flag per track in `trackList`.
+void collectPendingTracks(const std::filesystem::path& dir, const std::vector<spotify::TRACK>& trackList,
+	size_t offset, bool skipRecorded, std::vector<bool>& recorded, std::vector<spotify::TRACK>& pending)
+{
+	recorded.assign(trackList.size(), false);
+	if (skipRecorded) {
+		findRecordedTracks(dir, trackList, recorded);
+	}
+
+	pending.clear();
+	for (size_t i = offset; i < trackList.size(); i++) {
+		if (!recorded[i]) {
+			pending.push_back(trackList[i]);
+		}
+	}
+}
+
+// Record each track in order. With skipRecorded, a track whose file appeared since the list was made
+// (the same artist/title listed twice) is skipped.
+STM_ERROR recordTrackList(spotify& spot, const std::vector<spotify::TRACK>& tracks, bool skipRecorded,
+	const std::filesystem::path& playlistDir, PaDeviceIndex audioDevice, const Config& cfg)
+{
+	for (size_t i = 0; i < tracks.size(); i++) {
+		const spotify::TRACK& track = tracks[i];
+		if (skipRecorded && isTrackRecorded(playlistDir, track)) {
+			logger::info("Skipping duplicate: ", track.artistName, " - ", track.trackName);
+			continue;
+		}
+
+		logger::info("Track ", i + 1, "/", tracks.size(), " Title: ", track.trackName,
+			" Artist: ", track.artistName, " (", track.album, ")");
+		logger::info("Track Length: ", formatTrackLength(track.duration));
+
+		// Give the audio device / Spotify client time to settle between tracks
+		sleepMs(cfg.trackDelayMs);
+
+		const STM_ERROR err = recordTrack(spot, track, playlistDir, audioDevice, cfg);
+		if (err != STM_OK) {
+			return err;
+		}
+	}
+
+	return STM_OK;
+}
+
+// Check whether the playlist changed since `snapshotId` and record any tracks added to it, repeating
+// until a check finds nothing new (tracks can be added while the new ones are recording).
+// `snapshotId` is updated to the version that was last listed.
+STM_ERROR recordAddedTracks(spotify& spot, const std::string& playlistId, std::string& snapshotId,
+	const std::filesystem::path& playlistDir, PaDeviceIndex audioDevice, const Config& cfg)
+{
+	for (;;) {
+		spotify::PLAYLIST detail;
+		STM_ERROR err = spot.getPlaylistDetails(playlistId, detail);
+		if (err != STM_OK) {
+			logger::error("Failed to check the playlist for added tracks");
+
+			return err;
+		}
+
+		if (!detail.snapshotId.empty() && detail.snapshotId == snapshotId) {
+			logger::debug("Playlist unchanged (snapshot ", snapshotId, ")");
+
+			return STM_OK;
+		}
+
+		logger::info("Playlist was changed; listing its tracks again");
+		err = spot.enumTracksPlaylist(playlistId, detail.numOfTracks);
+		if (err != STM_OK) {
+			logger::error("Failed to enum playlist");
+
+			return err;
+		}
+
+		snapshotId = detail.snapshotId;
+
+		std::vector<bool> recorded;
+		std::vector<spotify::TRACK> added;
+		collectPendingTracks(playlistDir, spot.getTrackList(), cfg.playlistOffset, true, recorded, added);
+		if (added.empty()) {
+			logger::info("No new tracks to record (", spot.getTrackList().size(), " tracks, all recorded)");
+
+			return STM_OK;
+		}
+
+		logger::info(added.size(), " new track", added.size() == 1 ? " was" : "s were", " added to the playlist:");
+		for (std::vector<spotify::TRACK>::const_iterator i = added.begin(); i != added.end(); ++i) {
+			logger::print("[new]   ", i->artistName, " - ", i->trackName, " (", i->album, ") ");
+		}
+
+		logger::info("Play time to record: ", formatTotalTime(added));
+
+		// The Spotify Connect device can get a new ID if Spotify was restarted in the meantime
+		err = spot.setPrimaryDevice(cfg.defaultSpotifyDevice);
+		if (err != STM_OK) {
+			return err;
+		}
+
+		err = recordTrackList(spot, added, true, playlistDir, audioDevice, cfg);
+		if (err != STM_OK) {
+			return err;
+		}
+	}
+}
+
+// Check the playlist every watchIntervalMinutes and record what was added, until Ctrl+C.
+// A failed check (network down, Spotify not running) is logged and tried again at the next interval.
+STM_ERROR watchPlaylist(spotify& spot, const std::string& playlistId, std::string& snapshotId,
+	const std::filesystem::path& playlistDir, PaDeviceIndex audioDevice, const Config& cfg)
+{
+	const uint32_t intervalMs = cfg.watchIntervalMinutes * 60 * 1000;
+	for (;;) {
+		logger::info("Watching the playlist for new tracks; checking again in ", cfg.watchIntervalMinutes,
+			cfg.watchIntervalMinutes == 1 ? " minute" : " minutes", " (Ctrl+C to stop)");
+		if (!sleepUnlessInterrupted(intervalMs)) {
+			return STM_ERR_INTERRUPTED;
+		}
+
+		const STM_ERROR err = recordAddedTracks(spot, playlistId, snapshotId, playlistDir, audioDevice, cfg);
+		if (err == STM_ERR_INTERRUPTED) {
+			return err;
+		}
+
+		if (err != STM_OK) {
+			logger::warn("Check for new tracks failed (", stmErrorString(err), "); trying again at the next interval");
+		}
+	}
+}
+
 STM_ERROR loadConfig(std::filesystem::path& configPath, Config& cfg)
 {
 	STM_ERROR err = findConfigFile(configPath);
@@ -1014,6 +1154,9 @@ STM_ERROR run()
 		owner = playlistDetail.owner;
 	}
 
+	// The version of the playlist that was listed; later checks compare against it to spot added tracks
+	std::string snapshotId = playlistDetail.snapshotId;
+
 	err = spot.enumTracksPlaylist(playlistId, playlistDetail.numOfTracks);
 	if (err != STM_OK) {
 		logger::error("Failed to enum playlist");
@@ -1076,29 +1219,19 @@ STM_ERROR run()
 	// every missing one is recorded, so tracks added to the playlist since the last run are picked up
 	// wherever they were inserted
 	const bool skipRecorded = cfg.playlistOffset == 0 && cfg.resume;
-	std::vector<bool> recorded(trackList.size(), false);
-	if (skipRecorded) {
-		findRecordedTracks(playlistDir, trackList, recorded);
-	}
-
+	std::vector<bool> recorded;
 	std::vector<spotify::TRACK> toRecord;
-	for (size_t i = cfg.playlistOffset; i < trackList.size(); i++) {
-		if (!recorded[i]) {
-			toRecord.push_back(trackList[i]);
-		}
-	}
+	collectPendingTracks(playlistDir, trackList, cfg.playlistOffset, skipRecorded, recorded, toRecord);
 
 	const size_t alreadyRecorded = trackList.size() - cfg.playlistOffset - toRecord.size();
 	if (skipRecorded && alreadyRecorded > 0) {
 		if (toRecord.empty()) {
-			logger::info("All ", trackList.size(), " tracks are already recorded in ", shared::pathToUtf8(playlistDir),
-				"; nothing to do");
-
-			return STM_OK;
+			logger::info("All ", trackList.size(), " tracks are already recorded in ", shared::pathToUtf8(playlistDir));
 		}
-
-		logger::info(alreadyRecorded, " of ", trackList.size(), " tracks are already recorded; ",
-			toRecord.size(), " new or missing tracks will be recorded");
+		else {
+			logger::info(alreadyRecorded, " of ", trackList.size(), " tracks are already recorded; ",
+				toRecord.size(), " new or missing tracks will be recorded");
+		}
 	}
 	else if (cfg.playlistOffset == 0 && !cfg.resume && cfg.cleanPlaylistFolder) {
 		// Only when resume is off: with resume on, existing recordings are never deleted
@@ -1145,26 +1278,21 @@ STM_ERROR run()
 
 	sleepMs(2000);
 
-	for (size_t i = 0; i < toRecord.size(); i++) {
-		const spotify::TRACK& track = toRecord[i];
+	err = recordTrackList(spot, toRecord, skipRecorded, playlistDir, audioDevice, cfg);
+	if (err != STM_OK) {
+		return err;
+	}
 
-		// The same artist/title can appear twice in a playlist; it maps to the same file, so record it once
-		if (skipRecorded && isTrackRecorded(playlistDir, track)) {
-			logger::info("Skipping duplicate: ", track.artistName, " - ", track.trackName);
-			continue;
-		}
-
-		logger::info("Track ", i + 1, "/", toRecord.size(), " Title: ", track.trackName,
-			" Artist: ", track.artistName, " (", track.album, ")");
-		logger::info("Track Length: ", formatTrackLength(track.duration));
-
-		// Give the audio device / Spotify client time to settle between tracks
-		sleepMs(cfg.trackDelayMs);
-
-		err = recordTrack(spot, track, playlistDir, audioDevice, cfg);
+	// Recording a playlist takes as long as playing it, so tracks may have been added in the meantime
+	if (!toRecord.empty()) {
+		err = recordAddedTracks(spot, playlistId, snapshotId, playlistDir, audioDevice, cfg);
 		if (err != STM_OK) {
 			return err;
 		}
+	}
+
+	if (cfg.watchIntervalMinutes > 0) {
+		return watchPlaylist(spot, playlistId, snapshotId, playlistDir, audioDevice, cfg);
 	}
 
 	logger::info("All operations done, closing PA");

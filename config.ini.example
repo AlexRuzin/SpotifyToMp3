@@ -79,6 +79,11 @@ cleanPlaylistFolder=true
 # Pause before each track in milliseconds, so the audio device and Spotify settle (0-60000, default 3000)
 trackDelayMs=3000
 
+# Keep running after the playlist is recorded and check it for added tracks every this many minutes,
+# recording any new ones, until Ctrl+C (1-1440). 0 = exit when done (default). Either way, the playlist
+# is checked once more right after recording, for tracks added during the run.
+watchIntervalMinutes=0
+
 # ---- Logging ----
 # debug, info (default), warn or error
 logLevel=info

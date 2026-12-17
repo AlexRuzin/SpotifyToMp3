@@ -69,7 +69,7 @@ bool isTransientCurlError(CURLcode rc)
 }
 
 // Rate limiting and server-side failures that Spotify recovers from
-bool isTransientHttpStatus(long status)
+bool isTransientHttpStatus(uint32_t status)
 {
 	return status == 429 || status == 500 || status == 502 || status == 503 || status == 504;
 }
@@ -253,6 +253,7 @@ spotify::PLAYLIST parsePlaylist(const rapidjson::Value& v)
 	p.playlistName = getString(v, "name");
 	p.id = getString(v, "id");
 	p.URI = getString(v, "href");
+	p.snapshotId = getString(v, "snapshot_id");
 
 	const rapidjson::Value* owner = member(v, "owner");
 	if (owner) {
@@ -318,6 +319,24 @@ spotify::~spotify()
 STM_ERROR spotify::request(const std::string& verb, const std::string& url,
 	const std::vector<std::string>& headers, const std::string* body, std::string& response)
 {
+	uint32_t httpStatus = 0;
+	const STM_ERROR err = requestWithStatus(verb, url, headers, body, response, httpStatus);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	// Retried statuses were already logged when the retries ran out
+	if (httpStatus >= 400 && !isTransientHttpStatus(httpStatus)) {
+		logger::warn("HTTP ", httpStatus, " from ", verb, " ", url, ": ", truncateForLog(response));
+	}
+
+	return STM_OK;
+}
+
+STM_ERROR spotify::requestWithStatus(const std::string& verb, const std::string& url,
+	const std::vector<std::string>& headers, const std::string* body, std::string& response, uint32_t& httpStatus)
+{
+	httpStatus = 0;
 	for (size_t retry = 0; ; retry++) {
 		HTTP_ATTEMPT attempt;
 		const STM_ERROR err = performOnce(verb, url, headers, body, response, attempt);
@@ -327,15 +346,15 @@ STM_ERROR spotify::request(const std::string& verb, const std::string& url,
 
 		const bool transportFailed = attempt.curlCode != CURLE_OK;
 		const bool transient = transportFailed ? isTransientCurlError(attempt.curlCode)
-			: isTransientHttpStatus(attempt.httpStatus);
+			: isTransientHttpStatus(static_cast<uint32_t>(attempt.httpStatus));
 		const bool httpFailed = !transportFailed && attempt.httpStatus >= 400;
 
-		if (!transportFailed && !transient) {
-			// Not retried: the caller sees the body and reports Spotify's error message
-			if (httpFailed) {
-				logger::warn("HTTP ", attempt.httpStatus, " from ", verb, " ", url, ": ", truncateForLog(response));
-			}
+		if (!transportFailed) {
+			httpStatus = static_cast<uint32_t>(attempt.httpStatus);
+		}
 
+		if (!transportFailed && !transient) {
+			// Not retried: the caller gets the status and body and decides how to report it
 			if (retry > 0) {
 				logger::info("Request succeeded after ", retry, retry == 1 ? " retry: " : " retries: ", verb, " ", url);
 			}
@@ -604,9 +623,36 @@ STM_ERROR spotify::cmdPausePlayback()
 
 	std::lock_guard<std::mutex> lock(apiSync);
 
-	std::string response;
+	if (accessToken.empty()) {
+		logger::error("No access token; call startAccessTokenRefresh() first");
 
-	return authedRequest("PUT", webApi + "/me/player/pause?device_id=" + primaryDeviceId, nullptr, response);
+		return STM_ERR_AUTH;
+	}
+
+	const std::string url = webApi + "/me/player/pause?device_id=" + primaryDeviceId;
+	std::string response;
+	uint32_t httpStatus = 0;
+	const STM_ERROR err = requestWithStatus("PUT", url, { "Authorization: Bearer " + accessToken }, nullptr,
+		response, httpStatus);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	// Spotify answers 403 "Restriction violated" when there is nothing to pause, which is the normal
+	// case at the end of a track: a single track started with cmdResumePlaybackTrack() stops by itself
+	if (httpStatus == 403 && response.find("Restriction violated") != std::string::npos) {
+		logger::debug("Playback had already stopped; nothing to pause");
+
+		return STM_OK;
+	}
+
+	if (httpStatus >= 400) {
+		logger::warn("HTTP ", httpStatus, " from PUT ", url, ": ", truncateForLog(response));
+
+		return STM_ERR_API;
+	}
+
+	return STM_OK;
 }
 
 STM_ERROR spotify::cmdResumePlayback()
@@ -757,6 +803,9 @@ STM_ERROR spotify::getPlaylistDetails(const std::string& playlistId, PLAYLIST& o
 STM_ERROR spotify::enumTracksPlaylist(const std::string& playlistId, uint32_t numOfTracks)
 {
 	std::lock_guard<std::mutex> lock(apiSync);
+
+	// Replaces any earlier listing, so the playlist can be enumerated again to see what changed
+	trackList.clear();
 
 	uint32_t offset = 0;
 	while (offset < numOfTracks) {
