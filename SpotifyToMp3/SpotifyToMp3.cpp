@@ -1018,6 +1018,7 @@ STM_ERROR printAudioDevices(const Config& cfg)
 	return STM_OK;
 }
 
+// test
 STM_ERROR printSpotifyDevices(const Config& cfg, const std::filesystem::path& configPath)
 {
 	std::string savedRefreshToken;
