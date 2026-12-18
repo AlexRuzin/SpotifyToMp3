@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <chrono>
+#include <climits>
 #include <cstddef>
 #include <fstream>
 #include <iterator>
@@ -25,6 +26,7 @@
 #include <shellapi.h>
 #include <bcrypt.h>
 
+#include "base64.h"
 #include "logger.h"
 #include "shared.h"
 
@@ -142,22 +144,204 @@ std::string toLower(std::string s)
 	return s;
 }
 
-STM_ERROR randomState(std::string& out)
+STM_ERROR randomBytes(uint8_t* out, size_t count)
 {
-	uint8_t bytes[16];
-	const NTSTATUS status = BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+	if (count > ULONG_MAX) {
+		return STM_ERR_INVALID_ARG;
+	}
+
+	const NTSTATUS status = BCryptGenRandom(nullptr, out, static_cast<ULONG>(count), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
 	if (!BCRYPT_SUCCESS(status)) {
 		logger::error("BCryptGenRandom failed: ", status);
 
 		return STM_ERR_GENERIC;
 	}
 
-	static const char hexDigits[] = "0123456789abcdef";
+	return STM_OK;
+}
+
+STM_ERROR randomState(std::string& out)
+{
 	out.clear();
+	uint8_t bytes[16];
+	const STM_ERROR err = randomBytes(bytes, sizeof(bytes));
+	if (err != STM_OK) {
+		return err;
+	}
+
+	static const char hexDigits[] = "0123456789abcdef";
 	for (size_t i = 0; i < sizeof(bytes); i++) {
 		out += hexDigits[bytes[i] >> 4];
 		out += hexDigits[bytes[i] & 0x0F];
 	}
+
+	return STM_OK;
+}
+
+// Base64 with the URL-safe alphabet and no padding (RFC 4648 section 5), as PKCE requires
+std::string base64Url(const uint8_t* data, size_t size)
+{
+	std::string out = base64_encode(data, size);
+	for (std::string::iterator i = out.begin(); i != out.end(); ++i) {
+		if (*i == '+') {
+			*i = '-';
+		}
+		else if (*i == '/') {
+			*i = '_';
+		}
+	}
+
+	while (!out.empty() && out[out.size() - 1] == '=') {
+		out.erase(out.size() - 1);
+	}
+
+	return out;
+}
+
+class BcryptAlgorithm
+{
+public:
+	BcryptAlgorithm() :
+		handle(nullptr)
+	{
+	}
+
+	~BcryptAlgorithm()
+	{
+		if (handle != nullptr) {
+			BCryptCloseAlgorithmProvider(handle, 0);
+		}
+	}
+
+	BcryptAlgorithm(const BcryptAlgorithm&) = delete;
+	BcryptAlgorithm& operator=(const BcryptAlgorithm&) = delete;
+
+	STM_ERROR open(LPCWSTR algorithm)
+	{
+		const NTSTATUS status = BCryptOpenAlgorithmProvider(&handle, algorithm, nullptr, 0);
+		if (!BCRYPT_SUCCESS(status)) {
+			handle = nullptr;
+			logger::error("BCryptOpenAlgorithmProvider failed: ", status);
+
+			return STM_ERR_GENERIC;
+		}
+
+		return STM_OK;
+	}
+
+	BCRYPT_ALG_HANDLE get() const
+	{
+		return handle;
+	}
+
+private:
+	BCRYPT_ALG_HANDLE handle;
+};
+
+class BcryptHash
+{
+public:
+	BcryptHash() :
+		handle(nullptr)
+	{
+	}
+
+	~BcryptHash()
+	{
+		if (handle != nullptr) {
+			BCryptDestroyHash(handle);
+		}
+	}
+
+	BcryptHash(const BcryptHash&) = delete;
+	BcryptHash& operator=(const BcryptHash&) = delete;
+
+	STM_ERROR create(BCRYPT_ALG_HANDLE algorithm)
+	{
+		const NTSTATUS status = BCryptCreateHash(algorithm, &handle, nullptr, 0, nullptr, 0, 0);
+		if (!BCRYPT_SUCCESS(status)) {
+			handle = nullptr;
+			logger::error("BCryptCreateHash failed: ", status);
+
+			return STM_ERR_GENERIC;
+		}
+
+		return STM_OK;
+	}
+
+	BCRYPT_HASH_HANDLE get() const
+	{
+		return handle;
+	}
+
+private:
+	BCRYPT_HASH_HANDLE handle;
+};
+
+constexpr size_t sha256Bytes = 32;
+
+STM_ERROR sha256(const std::string& data, uint8_t (&out)[sha256Bytes])
+{
+	if (data.size() > ULONG_MAX) {
+		return STM_ERR_INVALID_ARG;
+	}
+
+	BcryptAlgorithm algorithm;
+	STM_ERROR err = algorithm.open(BCRYPT_SHA256_ALGORITHM);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	BcryptHash hash;
+	err = hash.create(algorithm.get());
+	if (err != STM_OK) {
+		return err;
+	}
+
+	// BCryptHashData takes a non-const pointer but does not modify the input
+	std::vector<uint8_t> input(data.begin(), data.end());
+	NTSTATUS status = BCryptHashData(hash.get(), input.empty() ? nullptr : input.data(),
+		static_cast<ULONG>(input.size()), 0);
+	if (!BCRYPT_SUCCESS(status)) {
+		logger::error("BCryptHashData failed: ", status);
+
+		return STM_ERR_GENERIC;
+	}
+
+	status = BCryptFinishHash(hash.get(), out, static_cast<ULONG>(sha256Bytes), 0);
+	if (!BCRYPT_SUCCESS(status)) {
+		logger::error("BCryptFinishHash failed: ", status);
+
+		return STM_ERR_GENERIC;
+	}
+
+	return STM_OK;
+}
+
+// PKCE (RFC 7636): a random verifier, and its S256 challenge for the authorize URL
+STM_ERROR makePkcePair(std::string& outVerifier, std::string& outChallenge)
+{
+	outVerifier.clear();
+	outChallenge.clear();
+
+	// 64 random bytes give an 86-character verifier, inside the allowed 43-128
+	uint8_t bytes[64];
+	STM_ERROR err = randomBytes(bytes, sizeof(bytes));
+	if (err != STM_OK) {
+		return err;
+	}
+
+	const std::string verifier = base64Url(bytes, sizeof(bytes));
+	SecureZeroMemory(bytes, sizeof(bytes));
+
+	uint8_t digest[sha256Bytes];
+	err = sha256(verifier, digest);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	outVerifier = verifier;
+	outChallenge = base64Url(digest, sizeof(digest));
 
 	return STM_OK;
 }
@@ -281,7 +465,10 @@ void sendHtml(SOCKET client, const std::string& status, const std::string& messa
 	shutdownGracefully(client);
 }
 
-STM_ERROR waitForCallback(SOCKET listener, uint32_t timeoutSeconds, QueryMap& outQuery)
+// Wait for the browser's redirect to /callback with this login's state. Anything else (another path,
+// an unreadable query, a different or missing state) is answered and ignored, so a stray or forged
+// request cannot end or cancel the login. Only the timeout or a socket failure stops the wait early.
+STM_ERROR waitForCallback(SOCKET listener, uint32_t timeoutSeconds, const std::string& expectedState, QueryMap& outQuery)
 {
 	const std::chrono::steady_clock::time_point deadline =
 		std::chrono::steady_clock::now() + std::chrono::seconds(timeoutSeconds);
@@ -339,9 +526,16 @@ STM_ERROR waitForCallback(SOCKET listener, uint32_t timeoutSeconds, QueryMap& ou
 		const std::string queryString = question == std::string::npos ? std::string() : target.substr(question + 1);
 		const STM_ERROR err = parseQuery(queryString, outQuery);
 		if (err != STM_OK) {
+			logger::warn("Ignored an unreadable request to the login listener");
 			sendHtml(client.get(), "400 Bad Request", "Could not read the login response.");
+			continue;
+		}
 
-			return err;
+		if (queryValue(outQuery, "state") != expectedState) {
+			logger::warn("Ignored a login response that does not belong to this login (state mismatch); still waiting");
+			sendHtml(client.get(), "400 Bad Request",
+				"This login response does not match the login SpotifyToMp3 started. Use the link it printed.");
+			continue;
 		}
 
 		if (!queryValue(outQuery, "error").empty()) {
@@ -370,9 +564,10 @@ std::string oauth::redirectUri(uint16_t port)
 }
 
 STM_ERROR oauth::requestAuthorizationCode(const std::string& clientId, uint16_t port,
-	uint32_t timeoutSeconds, std::string& outCode)
+	uint32_t timeoutSeconds, std::string& outCode, std::string& outCodeVerifier)
 {
 	outCode.clear();
+	outCodeVerifier.clear();
 	if (!isValueSet(clientId) || port == 0) {
 		return STM_ERR_INVALID_ARG;
 	}
@@ -412,6 +607,13 @@ STM_ERROR oauth::requestAuthorizationCode(const std::string& clientId, uint16_t 
 		return err;
 	}
 
+	std::string codeVerifier;
+	std::string codeChallenge;
+	err = makePkcePair(codeVerifier, codeChallenge);
+	if (err != STM_OK) {
+		return err;
+	}
+
 	const std::string uri = redirectUri(port);
 	std::string authParams;
 	err = shared::buildQuery({
@@ -419,7 +621,9 @@ STM_ERROR oauth::requestAuthorizationCode(const std::string& clientId, uint16_t 
 		{ "client_id", clientId },
 		{ "scope", scopes },
 		{ "redirect_uri", uri },
-		{ "state", state } }, authParams);
+		{ "state", state },
+		{ "code_challenge_method", "S256" },
+		{ "code_challenge", codeChallenge } }, authParams);
 	if (err != STM_OK) {
 		return err;
 	}
@@ -438,7 +642,7 @@ STM_ERROR oauth::requestAuthorizationCode(const std::string& clientId, uint16_t 
 	logger::info("Waiting up to ", timeoutSeconds, " seconds for the redirect to ", uri);
 
 	QueryMap query;
-	err = waitForCallback(listener.get(), timeoutSeconds, query);
+	err = waitForCallback(listener.get(), timeoutSeconds, state, query);
 	if (err == STM_ERR_TIMEOUT) {
 		logger::error("Timed out waiting for the Spotify login");
 
@@ -456,18 +660,15 @@ STM_ERROR oauth::requestAuthorizationCode(const std::string& clientId, uint16_t 
 		return STM_ERR_AUTH;
 	}
 
-	if (queryValue(query, "state") != state) {
-		logger::error("Login response state mismatch; ignoring it");
-
-		return STM_ERR_AUTH;
-	}
-
+	// waitForCallback() only returns a response whose state matches this login
 	outCode = queryValue(query, "code");
 	if (outCode.empty()) {
 		logger::error("Login response did not contain an authorization code");
 
 		return STM_ERR_AUTH;
 	}
+
+	outCodeVerifier = codeVerifier;
 
 	return STM_OK;
 }

@@ -24,12 +24,14 @@ bool isValueSet(const std::string& value);
 // "http://127.0.0.1:<port>/callback"
 std::string redirectUri(uint16_t port);
 
-// Open the Spotify login page in the browser and wait for the redirect.
-// On success, outCode holds the authorization code to pass to spotify::exchangeAuthorizationCode().
+// Open the Spotify login page in the browser and wait for the redirect. Uses PKCE (RFC 7636), so no
+// client secret is involved. On success, outCode holds the authorization code and outCodeVerifier the
+// PKCE verifier; pass both to spotify::exchangeAuthorizationCode().
+// Redirects whose state does not match this login are answered and ignored, and waiting continues.
 // Returns STM_ERR_NETWORK if the listener cannot be started (e.g. port in use), STM_ERR_AUTH if
-// the user denied access or the response failed validation, STM_ERR_TIMEOUT if nobody logged in.
+// the user denied access or the response had no code, STM_ERR_TIMEOUT if nobody logged in.
 STM_ERROR requestAuthorizationCode(const std::string& clientId, uint16_t port,
-	uint32_t timeoutSeconds, std::string& outCode);
+	uint32_t timeoutSeconds, std::string& outCode, std::string& outCodeVerifier);
 
 // Set refreshToken= in the [api] section of the ini file (adding the key if it is missing),
 // leaving every other line untouched. An empty token clears the value.

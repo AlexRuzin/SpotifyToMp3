@@ -39,10 +39,17 @@ public:
 	// Runs while API calls are blocked, so it must not call back into this class.
 	typedef std::function<void(const std::string&)> RefreshTokenCallback;
 
-	// accessRefreshRate is in minutes
-	spotify(std::string clientId, std::string clientSecret, uint32_t accessRefreshRate);
-	spotify(std::string clientId, std::string clientSecret, std::string refreshToken, uint32_t accessRefreshRate);
+	// accessRefreshRate is in minutes. No client secret: login uses the Authorization Code flow with PKCE
+	spotify(std::string clientId, uint32_t accessRefreshRate);
+	spotify(std::string clientId, std::string refreshToken, uint32_t accessRefreshRate);
 	~spotify();
+
+	// True if `id` looks like a Spotify ID: 22 characters of base62 (0-9, a-z, A-Z)
+	static bool isValidId(const std::string& id);
+
+	// Accept a playlist ID, a "spotify:playlist:<id>" URI or an "https://open.spotify.com/playlist/<id>?si=..."
+	// link, and return the bare ID. Returns STM_ERR_INVALID_ARG if no valid ID is found.
+	static STM_ERROR parsePlaylistId(const std::string& input, std::string& outId);
 
 	spotify(const spotify&) = delete;
 	spotify& operator=(const spotify&) = delete;
@@ -54,11 +61,10 @@ public:
 	// Returns STM_ERR_AUTH if there is no refresh token or Spotify rejected it (revoked / expired).
 	STM_ERROR startAccessTokenRefresh();
 
-	// Exchange an authorization code (from the browser login) for an access token and refresh token
-	STM_ERROR exchangeAuthorizationCode(const std::string& code, const std::string& redirectUri);
-
-	// Obtain access token (client_credentials, obsolete)
-	STM_ERROR obtainAccessToken();
+	// Exchange an authorization code (from the browser login) for an access token and refresh token.
+	// codeVerifier is the PKCE verifier that oauth::requestAuthorizationCode() returned with the code.
+	STM_ERROR exchangeAuthorizationCode(const std::string& code, const std::string& redirectUri,
+		const std::string& codeVerifier);
 
 	// Resume playback on the primary device
 	STM_ERROR cmdResumePlayback();
@@ -119,7 +125,6 @@ public:
 private:
 
 	const std::string clientId;
-	const std::string clientSecret;
 	std::string refreshToken;	// guarded by apiSync; Spotify may rotate it on refresh
 	RefreshTokenCallback refreshTokenCallback;
 	const uint32_t accessTokenRefreshRate;
@@ -162,4 +167,7 @@ private:
 
 	// Authenticated GET whose response is parsed as JSON. The caller must hold apiSync.
 	STM_ERROR getJson(const std::string& url, rapidjson::Document& doc);
+
+	// "?device_id=<primary device, URL-encoded>". Returns STM_ERR_INVALID_ARG if no device is selected.
+	STM_ERROR deviceQuery(std::string& out) const;
 };

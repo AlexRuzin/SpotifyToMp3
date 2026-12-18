@@ -1,9 +1,9 @@
 # SpotifyToMp3 configuration template.
 # Copy this file to config.ini (next to the executable or in any parent folder) and fill in the <...> values.
-# config.ini holds your Spotify secret and is excluded from git; this example file is safe to commit.
+# config.ini is excluded from git (it can hold a refresh token); this example file is safe to commit.
 #
-# All settings go in the [api] section. Only clientId, clientSecret, defaultSpotifyDevice and
-# defaultAudioDevice are required; anything left out uses the default shown.
+# All settings go in the [api] section. Only clientId, defaultSpotifyDevice and defaultAudioDevice
+# are required; anything left out uses the default shown.
 # Run "SpotifyToMp3.exe --list-devices" to see the device names you can use.
 
 [api]
@@ -11,8 +11,8 @@
 # ---- Spotify app & login ----
 # From https://developer.spotify.com/dashboard -> your app -> Settings.
 # The app's Redirect URI must be exactly http://127.0.0.1:8888/callback (or the redirectPort below).
+# Only the Client ID is needed: login uses PKCE, so the Client Secret is never used or stored.
 clientId=<client ID>
-clientSecret=<client secret>
 
 # Leave empty. The browser login stores the token in Windows Credential Manager.
 # A token put here is used first, then moved into Credential Manager (with tokenStorage=credman)
@@ -31,7 +31,8 @@ loginTimeout=180
 accessTokenRefresh=15
 
 # ---- Playlist ----
-# search: pick a playlist interactively. static: use playlistSearch/playlistAuthor. id: enter a playlist ID
+# search: pick a playlist interactively. static: use playlistSearch/playlistAuthor.
+# id: paste a playlist ID, spotify:playlist: URI or https://open.spotify.com/playlist/... link
 mode=search
 playlistSearch=<playlist name, for mode=static>
 playlistAuthor=<playlist owner, for mode=static>

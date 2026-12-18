@@ -66,7 +66,6 @@ struct Config {
 	Mode mode = Mode::Search;
 
 	std::string clientId;
-	std::string clientSecret;
 	std::string refreshToken;
 	std::string defaultSpotifyDevice;
 
@@ -286,7 +285,13 @@ STM_ERROR processIni(const std::filesystem::path& filename, Config& cfg)
 	}
 
 	cfg.clientId = reader.Get(sec, "clientId", "unknown");
-	cfg.clientSecret = reader.Get(sec, "clientSecret", "unknown");
+
+	// Login uses PKCE now, so the client secret is never read or sent
+	if (oauth::isValueSet(reader.Get(sec, "clientSecret", ""))) {
+		logger::warn("clientSecret in config.ini is no longer used (login now uses PKCE). "
+			"Delete that line so the secret is not kept on disk");
+	}
+
 	cfg.refreshToken = reader.Get(sec, "refreshToken", "unknown");
 	cfg.defaultSpotifyDevice = reader.Get(sec, "defaultSpotifyDevice", "unknown");
 	cfg.playlist = reader.Get(sec, "playlistSearch", "unknown");
@@ -429,7 +434,7 @@ STM_ERROR processIni(const std::filesystem::path& filename, Config& cfg)
 }
 
 // Find the saved refresh token; `out` is left empty if there is none.
-// A token in config.ini always wins, so manual setup and tools/getRefreshToken.ps1 keep working.
+// A token in config.ini always wins, so a token pasted in by hand is picked up.
 // With Credential Manager storage, that token is moved into Credential Manager and cleared from the file.
 STM_ERROR loadRefreshToken(const Config& cfg, const std::filesystem::path& configPath, std::string& out)
 {
@@ -507,8 +512,9 @@ void setTokenSaver(spotify& spot, const Config& cfg, const std::filesystem::path
 STM_ERROR browserLogin(spotify& spot, const Config& cfg)
 {
 	std::string code;
+	std::string codeVerifier;
 	STM_ERROR err = oauth::requestAuthorizationCode(cfg.clientId, cfg.redirectPort,
-		cfg.loginTimeoutSeconds, code);
+		cfg.loginTimeoutSeconds, code, codeVerifier);
 	if (err != STM_OK) {
 		logger::error("Spotify login failed. Check that the app's Redirect URI is exactly ",
 			oauth::redirectUri(cfg.redirectPort));
@@ -516,7 +522,7 @@ STM_ERROR browserLogin(spotify& spot, const Config& cfg)
 		return err;
 	}
 
-	err = spot.exchangeAuthorizationCode(code, oauth::redirectUri(cfg.redirectPort));
+	err = spot.exchangeAuthorizationCode(code, oauth::redirectUri(cfg.redirectPort), codeVerifier);
 	if (err != STM_OK) {
 		logger::error("Failed to exchange the authorization code for tokens");
 
@@ -601,6 +607,27 @@ STM_ERROR searchConsole(spotify& s, spotify::PLAYLIST& out)
 		out = playlists[userIndex - 1];
 
 		return STM_OK;
+	}
+}
+
+// Ask for a playlist until a valid ID, spotify:playlist: URI or open.spotify.com link is entered
+STM_ERROR promptPlaylistId(std::string& out)
+{
+	out.clear();
+	for (;;) {
+		logger::prompt("Enter playlist ID or link: ");
+		std::string input;
+		const STM_ERROR err = console::readLine(input);
+		if (err != STM_OK) {
+			return err;
+		}
+
+		if (spotify::parsePlaylistId(input, out) == STM_OK) {
+			return STM_OK;
+		}
+
+		logger::error("Not a playlist ID or link. Paste an ID like 37i9dQZF1DXcBWIGoYBM5M, or a link like "
+			"https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M");
 	}
 }
 
@@ -939,8 +966,8 @@ STM_ERROR loadConfig(std::filesystem::path& configPath, Config& cfg)
 
 STM_ERROR prepareSpotifyLogin(const Config& cfg, const std::filesystem::path& configPath, std::string& savedRefreshToken)
 {
-	if (!oauth::isValueSet(cfg.clientId) || !oauth::isValueSet(cfg.clientSecret)) {
-		logger::error("Set clientId and clientSecret in ", shared::pathToUtf8(configPath));
+	if (!oauth::isValueSet(cfg.clientId)) {
+		logger::error("Set clientId in ", shared::pathToUtf8(configPath));
 
 		return STM_ERR_CONFIG;
 	}
@@ -1027,7 +1054,7 @@ STM_ERROR printSpotifyDevices(const Config& cfg, const std::filesystem::path& co
 		return err;
 	}
 
-	spotify spot{ cfg.clientId, cfg.clientSecret, savedRefreshToken, cfg.accessTokenRefresh };
+	spotify spot{ cfg.clientId, savedRefreshToken, cfg.accessTokenRefresh };
 	err = authenticate(spot, cfg, configPath, !savedRefreshToken.empty());
 	if (err != STM_OK) {
 		return err;
@@ -1094,7 +1121,7 @@ STM_ERROR run()
 		return err;
 	}
 
-	spotify spot{ cfg.clientId, cfg.clientSecret, savedRefreshToken, cfg.accessTokenRefresh };
+	spotify spot{ cfg.clientId, savedRefreshToken, cfg.accessTokenRefresh };
 	err = authenticate(spot, cfg, configPath, !savedRefreshToken.empty());
 	if (err != STM_OK) {
 		return err;
@@ -1121,8 +1148,7 @@ STM_ERROR run()
 	}
 
 	case Mode::IdOnly:
-		logger::prompt("Enter playlist ID: ");
-		err = console::readLine(playlistId);
+		err = promptPlaylistId(playlistId);
 		if (err != STM_OK) {
 			return err;
 		}
@@ -1305,7 +1331,11 @@ STM_ERROR run()
 
 int main(int argc, char** argv)
 {
-	interrupt::install();
+	// Not fatal: without the handler, recording still works and Ctrl+C just ends the app at once
+	if (interrupt::install() != STM_OK) {
+		logger::info("Continuing without Ctrl+C cleanup");
+	}
+
 	console::initUtf8();
 
 	commandLine args;

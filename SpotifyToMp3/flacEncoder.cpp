@@ -9,7 +9,7 @@
 
 namespace {
 
-const char* const commentText = "https://github.com/AlexRuzin/SpotifyToMp3";
+const char* const commentText = "SpotifyToLAME";
 
 // Room reserved after the tags, so they can be edited later without rewriting the file
 constexpr uint32_t paddingBytes = 1024;

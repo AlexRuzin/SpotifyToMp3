@@ -8,7 +8,7 @@
 
 namespace {
 
-const char* const commentText = "https://github.com/AlexRuzin/SpotifyToMp3";
+const char* const commentText = "SpotifyToMp3";
 
 // Initial output buffer; grown in encode() if a block needs more
 constexpr size_t initialBufferBytes = 1024 * 128;

@@ -58,7 +58,11 @@ Spotify uses OAuth2. The app handles the whole login itself: the first time you 
 1. In the [Spotify developer dashboard](https://developer.spotify.com/dashboard), create an app or open your existing one. Under **Settings**:
    - Add the Redirect URI ```http://127.0.0.1:8888/callback```. It must match exactly: use ```127.0.0.1```, not ```localhost```, and no trailing slash. To use another port, set ```redirectPort``` in config.ini and change the port in the URI to match.
    - Tick **Web API** as one of the APIs the app uses.
-2. Copy ```config.ini.example``` to ```config.ini```, then put the app's **Client ID** and **Client Secret** into ```clientId``` and ```clientSecret```. Leave ```refreshToken=``` empty. config.ini is excluded from git, so your secret stays local.
+2. Copy ```config.ini.example``` to ```config.ini```, then put the app's **Client ID** into ```clientId```. Leave ```refreshToken=``` empty. config.ini is excluded from git.
+
+The login uses the Authorization Code flow with PKCE, so the app never needs your **Client Secret**. Don't put it in config.ini; if an older config.ini still has a ```clientSecret=``` line, the app warns you, and you can delete it.
+
+Upgrading from a version that used the Client Secret: refresh tokens issued that way can't be refreshed without it. On the first start the saved token is refused, the app opens the browser login once, and stores the new token in the same place.
 
 The app looks for config.ini next to the executable first, then in each parent folder.
 
@@ -78,7 +82,7 @@ The refresh token gives full access to your Spotify account, so by default it is
 | ```memory``` | Only inside the running app; never written anywhere | Every run |
 | ```config``` | Plain text on the ```refreshToken=``` line of config.ini | Once |
 
-A token typed into ```refreshToken=``` is always used first. With ```credman```, the app moves it into Credential Manager on startup and clears the line in config.ini; only that line is changed. This is how ```tools/getRefreshToken.ps1``` and manual setup keep working.
+A token typed into ```refreshToken=``` is always used first. With ```credman```, the app moves it into Credential Manager on startup and clears the line in config.ini; only that line is changed. This lets you paste a token in by hand, for example one copied from another machine.
 
 If you're upgrading from a version that saved the token in config.ini, you don't need to do anything. On the first start the app logs "Moved the refresh token from config.ini into Windows Credential Manager", and the ```refreshToken=``` line is empty afterwards.
 
@@ -91,41 +95,20 @@ If you're upgrading from a version that saved the token in config.ini, you don't
 #### Troubleshooting
 - **```INVALID_CLIENT: Invalid redirect URI```** in the browser: the Redirect URI in the dashboard doesn't exactly match ```http://127.0.0.1:<port>/callback```.
 - **"Failed to listen on 127.0.0.1:8888 (is the port already in use?)"**: another program is using the port. Pick another one with ```redirectPort``` in config.ini, and update the dashboard to match.
-- **"Set clientId and clientSecret"**: one of them is empty or still a ```<...>``` placeholder.
+- **"Set clientId"**: it is empty or still a ```<...>``` placeholder.
+- **"Ignored a login response that does not belong to this login"**: something opened the callback URL with the wrong ```state```, for example an old login tab. The app keeps waiting; finish the login in the tab it opened, or open the URL it printed.
 - **"Could not read the refresh token from Windows Credential Manager"**: Credential Manager isn't available (for example, under some restricted accounts). Set ```tokenStorage=config``` to keep the token in config.ini instead.
-
-### Fallback: tools/getRefreshToken.ps1
-If the built-in login doesn't work for you, ```tools/getRefreshToken.ps1``` does the same login from PowerShell and writes the refresh token into config.ini. It's also useful for setting the token up before you run the app, or for checking whether a login problem is in the app or in your Spotify app settings.
-
-It needs the same one-time setup as above, and Windows, because it opens your browser and listens on a local port. config.ini must have a ```refreshToken=``` line; it can be empty or hold an old token, which gets replaced.
-
-From a Windows PowerShell or cmd window in the repo root (not WSL), run:
-```
-powershell -ExecutionPolicy Bypass -File tools\getRefreshToken.ps1
-```
-
-Log in in the browser window that opens. When the page says "Done", the token has been saved to config.ini. On its next start the app uses it and, with the default ```tokenStorage=credman```, moves it into Credential Manager and clears it from config.ini.
-
-Optional parameters:
-```
-# Use a config.ini somewhere else (default: config.ini in the repo root)
-powershell -ExecutionPolicy Bypass -File tools\getRefreshToken.ps1 -ConfigPath C:\path\to\config.ini
-
-# Use another port (also change the Redirect URI in the dashboard to match)
-powershell -ExecutionPolicy Bypass -File tools\getRefreshToken.ps1 -Port 9000
-```
 
 ## Config.ini Sample
 The same settings are in ```config.ini.example``` in the repo root, ready to copy.
 
-All settings go in the ```[api]``` section. Only ```clientId```, ```clientSecret```, ```defaultSpotifyDevice``` and ```defaultAudioDevice``` are required; everything else can be left out to use the default shown. Numbers and true/false values are checked on startup, and the app stops with a message naming the setting if one is invalid.
+All settings go in the ```[api]``` section. Only ```clientId```, ```defaultSpotifyDevice``` and ```defaultAudioDevice``` are required; everything else can be left out to use the default shown. Numbers and true/false values are checked on startup, and the app stops with a message naming the setting if one is invalid.
 
 ```
 [api]
 
 # ---- Spotify app & login ----
 clientId=<client ID>
-clientSecret=<client Secret>
 
 # Leave empty. The browser login stores the token in Windows Credential Manager.
 # A token put here is used first, then moved into Credential Manager (with tokenStorage=credman)
@@ -144,7 +127,8 @@ loginTimeout=180
 accessTokenRefresh=15
 
 # ---- Playlist ----
-# search: pick a playlist interactively. static: use playlistSearch/playlistAuthor. id: enter a playlist ID
+# search: pick a playlist interactively. static: use playlistSearch/playlistAuthor.
+# id: paste a playlist ID, spotify:playlist: URI or https://open.spotify.com/playlist/... link
 mode=search
 playlistSearch=Melodic Techno
 playlistAuthor=Silhouettes

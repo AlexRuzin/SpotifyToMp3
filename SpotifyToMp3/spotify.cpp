@@ -11,7 +11,6 @@
 #include <curl/curl.h>
 #include <rapidjson/document.h>
 
-#include "base64.h"
 #include "interrupt.h"
 #include "logger.h"
 #include "shared.h"
@@ -133,7 +132,10 @@ STM_ERROR performOnce(const std::string& verb, const std::string& url, const std
 	curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
 	curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, connectTimeoutSeconds);
 	curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, requestTimeoutSeconds);
-	curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYPEER, 0L);
+	// Always verify the server certificate and host name. Tokens travel over these connections, so
+	// never turn this off; Schannel (vcpkg's default on Windows) checks against the Windows certificate store
+	curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYPEER, 1L);
+	curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYHOST, 2L);
 	curl_easy_setopt(curl.get(), CURLOPT_CUSTOMREQUEST, verb.c_str());
 	curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, writeCallback);
 	curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &response);
@@ -287,16 +289,91 @@ uint32_t parseYear(const std::string& date)
 	return year;
 }
 
+// Token endpoint "error" codes that mean the refresh token cannot be used, so a new login is needed.
+// A token issued before the switch to PKCE needs the old client secret and is refused with one of these.
+bool isRejectedTokenError(const std::string& error)
+{
+	return error == "invalid_grant" || error == "invalid_client" ||
+		error == "invalid_request" || error == "unauthorized_client";
 }
 
-spotify::spotify(std::string clientId, std::string clientSecret, uint32_t accessRefreshRate) :
-	spotify(std::move(clientId), std::move(clientSecret), "", accessRefreshRate)
+bool isBase62(char c)
+{
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+}
+
+bool spotify::isValidId(const std::string& id)
+{
+	if (id.size() != 22) {
+		return false;
+	}
+
+	for (size_t i = 0; i < id.size(); i++) {
+		if (!isBase62(id[i])) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
+STM_ERROR spotify::parsePlaylistId(const std::string& input, std::string& outId)
+{
+	outId.clear();
+
+	size_t start = 0;
+	size_t end = input.size();
+	while (start < end && std::isspace(static_cast<uint8_t>(input[start]))) {
+		start++;
+	}
+
+	while (end > start && std::isspace(static_cast<uint8_t>(input[end - 1]))) {
+		end--;
+	}
+
+	const std::string text = input.substr(start, end - start);
+	if (isValidId(text)) {
+		outId = text;
+
+		return STM_OK;
+	}
+
+	// "spotify:playlist:<id>" or ".../playlist/<id>?si=..."
+	const char* const markers[] = { "playlist:", "playlist/" };
+	for (size_t m = 0; m < sizeof(markers) / sizeof(markers[0]); m++) {
+		const size_t pos = text.find(markers[m]);
+		if (pos == std::string::npos) {
+			continue;
+		}
+
+		const size_t idStart = pos + std::char_traits<char>::length(markers[m]);
+		size_t idEnd = idStart;
+		while (idEnd < text.size() && isBase62(text[idEnd])) {
+			idEnd++;
+		}
+
+		const std::string candidate = text.substr(idStart, idEnd - idStart);
+		const bool endsCleanly = idEnd == text.size() || text[idEnd] == '?' || text[idEnd] == '/' ||
+			text[idEnd] == '#' || text[idEnd] == '&';
+		if (endsCleanly && isValidId(candidate)) {
+			outId = candidate;
+
+			return STM_OK;
+		}
+	}
+
+	return STM_ERR_INVALID_ARG;
+}
+
+spotify::spotify(std::string clientId, uint32_t accessRefreshRate) :
+	spotify(std::move(clientId), "", accessRefreshRate)
 {
 }
 
-spotify::spotify(std::string clientId, std::string clientSecret, std::string refreshToken, uint32_t accessRefreshRate) :
+spotify::spotify(std::string clientId, std::string refreshToken, uint32_t accessRefreshRate) :
 	clientId(std::move(clientId)),
-	clientSecret(std::move(clientSecret)),
 	refreshToken(std::move(refreshToken)),
 	accessTokenRefreshRate(accessRefreshRate ? accessRefreshRate : defaultRefreshRateMinutes)
 {
@@ -415,6 +492,26 @@ STM_ERROR spotify::getJson(const std::string& url, rapidjson::Document& doc)
 	return parseResponse(response, doc);
 }
 
+STM_ERROR spotify::deviceQuery(std::string& out) const
+{
+	out.clear();
+	if (primaryDeviceId.empty()) {
+		logger::error("No Spotify device selected; call setPrimaryDevice() first");
+
+		return STM_ERR_INVALID_ARG;
+	}
+
+	std::string query;
+	const STM_ERROR err = shared::buildQuery({ { "device_id", primaryDeviceId } }, query);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	out = "?" + query;
+
+	return STM_OK;
+}
+
 void spotify::setRefreshTokenCallback(RefreshTokenCallback callback)
 {
 	refreshTokenCallback = std::move(callback);
@@ -496,12 +593,12 @@ STM_ERROR spotify::authRefreshToken()
 		return STM_ERR_AUTH;
 	}
 
+	// PKCE clients identify themselves with client_id alone; no client secret is sent
 	std::string postData;
 	STM_ERROR err = shared::buildQuery({
 		{ "grant_type", "refresh_token" },
 		{ "refresh_token", refreshToken },
-		{ "client_id", clientId },
-		{ "client_secret", clientSecret } }, postData);
+		{ "client_id", clientId } }, postData);
 	if (err != STM_OK) {
 		return err;
 	}
@@ -514,8 +611,8 @@ STM_ERROR spotify::authRefreshToken()
 
 	rapidjson::Document doc;
 	err = parseResponse(response, doc);
-	if (err == STM_ERR_API && getString(doc, "error") == "invalid_grant") {
-		logger::error("Spotify rejected the refresh token (revoked or expired)");
+	if (err == STM_ERR_API && isRejectedTokenError(getString(doc, "error"))) {
+		logger::error("Spotify rejected the refresh token (revoked, expired, or issued before the switch to PKCE login)");
 
 		return STM_ERR_AUTH;
 	}
@@ -541,28 +638,29 @@ STM_ERROR spotify::authRefreshToken()
 	return STM_OK;
 }
 
-STM_ERROR spotify::exchangeAuthorizationCode(const std::string& code, const std::string& redirectUri)
+STM_ERROR spotify::exchangeAuthorizationCode(const std::string& code, const std::string& redirectUri,
+	const std::string& codeVerifier)
 {
-	if (code.empty() || redirectUri.empty()) {
+	if (code.empty() || redirectUri.empty() || codeVerifier.empty()) {
 		return STM_ERR_INVALID_ARG;
 	}
 
 	std::lock_guard<std::mutex> lock(apiSync);
 
-	const std::string raw = clientId + ":" + clientSecret;
-	const std::string authHeader = "Authorization: Basic " +
-		base64_encode(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
+	// PKCE: the verifier proves this is the client that started the login, in place of a client secret
 	std::string postData;
 	STM_ERROR err = shared::buildQuery({
 		{ "grant_type", "authorization_code" },
 		{ "code", code },
-		{ "redirect_uri", redirectUri } }, postData);
+		{ "redirect_uri", redirectUri },
+		{ "client_id", clientId },
+		{ "code_verifier", codeVerifier } }, postData);
 	if (err != STM_OK) {
 		return err;
 	}
 
 	std::string response;
-	err = request("POST", accountsApi, { authHeader, "Content-Type: application/x-www-form-urlencoded" }, &postData, response);
+	err = request("POST", accountsApi, { "Content-Type: application/x-www-form-urlencoded" }, &postData, response);
 	if (err != STM_OK) {
 		return err;
 	}
@@ -589,39 +687,15 @@ STM_ERROR spotify::exchangeAuthorizationCode(const std::string& code, const std:
 	return STM_OK;
 }
 
-STM_ERROR spotify::obtainAccessToken()
-{
-	std::lock_guard<std::mutex> lock(apiSync);
-
-	const std::string raw = clientId + ":" + clientSecret;
-	const std::string authHeader = "Authorization: Basic " +
-		base64_encode(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
-	const std::string postData = "grant_type=client_credentials";
-
-	std::string response;
-	STM_ERROR err = request("POST", accountsApi, { authHeader, "Content-Type: application/x-www-form-urlencoded" }, &postData, response);
-	if (err != STM_OK) {
-		return err;
-	}
-
-	rapidjson::Document doc;
-	err = parseResponse(response, doc);
-	if (err != STM_OK) {
-		return err;
-	}
-
-	accessToken = getString(doc, "access_token");
-
-	return accessToken.empty() ? STM_ERR_AUTH : STM_OK;
-}
-
 STM_ERROR spotify::cmdPausePlayback()
 {
-	if (primaryDeviceId.empty()) {
-		return STM_ERR_INVALID_ARG;
-	}
-
 	std::lock_guard<std::mutex> lock(apiSync);
+
+	std::string device;
+	STM_ERROR err = deviceQuery(device);
+	if (err != STM_OK) {
+		return err;
+	}
 
 	if (accessToken.empty()) {
 		logger::error("No access token; call startAccessTokenRefresh() first");
@@ -629,10 +703,10 @@ STM_ERROR spotify::cmdPausePlayback()
 		return STM_ERR_AUTH;
 	}
 
-	const std::string url = webApi + "/me/player/pause?device_id=" + primaryDeviceId;
+	const std::string url = webApi + "/me/player/pause" + device;
 	std::string response;
 	uint32_t httpStatus = 0;
-	const STM_ERROR err = requestWithStatus("PUT", url, { "Authorization: Bearer " + accessToken }, nullptr,
+	err = requestWithStatus("PUT", url, { "Authorization: Bearer " + accessToken }, nullptr,
 		response, httpStatus);
 	if (err != STM_OK) {
 		return err;
@@ -657,28 +731,39 @@ STM_ERROR spotify::cmdPausePlayback()
 
 STM_ERROR spotify::cmdResumePlayback()
 {
-	if (primaryDeviceId.empty()) {
-		return STM_ERR_INVALID_ARG;
-	}
-
 	std::lock_guard<std::mutex> lock(apiSync);
+
+	std::string device;
+	const STM_ERROR err = deviceQuery(device);
+	if (err != STM_OK) {
+		return err;
+	}
 
 	std::string response;
 
-	return authedRequest("PUT", webApi + "/me/player/play?device_id=" + primaryDeviceId, nullptr, response);
+	return authedRequest("PUT", webApi + "/me/player/play" + device, nullptr, response);
 }
 
 STM_ERROR spotify::cmdResumePlaybackTrack(const std::string& trackId)
 {
-	if (primaryDeviceId.empty()) {
+	// The ID goes into a JSON body, so only accept a real Spotify ID
+	if (!isValidId(trackId)) {
+		logger::error("Invalid Spotify track ID: \"", trackId, "\"");
+
 		return STM_ERR_INVALID_ARG;
 	}
 
 	std::lock_guard<std::mutex> lock(apiSync);
 
+	std::string device;
+	STM_ERROR err = deviceQuery(device);
+	if (err != STM_OK) {
+		return err;
+	}
+
 	const std::string body = "{ \"uris\": [\"spotify:track:" + trackId + "\"] }";
 	std::string response;
-	const STM_ERROR err = authedRequest("PUT", webApi + "/me/player/play?device_id=" + primaryDeviceId, &body, response);
+	err = authedRequest("PUT", webApi + "/me/player/play" + device, &body, response);
 	if (err != STM_OK) {
 		return err;
 	}
@@ -783,6 +868,13 @@ STM_ERROR spotify::searchPlaylist(const std::string& playlist, const std::string
 
 STM_ERROR spotify::getPlaylistDetails(const std::string& playlistId, PLAYLIST& out)
 {
+	// The ID goes into the URL path, so anything but a real Spotify ID could reach another endpoint
+	if (!isValidId(playlistId)) {
+		logger::error("Invalid Spotify playlist ID: \"", playlistId, "\"");
+
+		return STM_ERR_INVALID_ARG;
+	}
+
 	std::lock_guard<std::mutex> lock(apiSync);
 
 	rapidjson::Document doc;
@@ -802,6 +894,12 @@ STM_ERROR spotify::getPlaylistDetails(const std::string& playlistId, PLAYLIST& o
 
 STM_ERROR spotify::enumTracksPlaylist(const std::string& playlistId, uint32_t numOfTracks)
 {
+	if (!isValidId(playlistId)) {
+		logger::error("Invalid Spotify playlist ID: \"", playlistId, "\"");
+
+		return STM_ERR_INVALID_ARG;
+	}
+
 	std::lock_guard<std::mutex> lock(apiSync);
 
 	// Replaces any earlier listing, so the playlist can be enumerated again to see what changed
