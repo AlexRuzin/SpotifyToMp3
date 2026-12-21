@@ -16,19 +16,16 @@ struct TrackTags {
 	uint32_t year = 0;
 };
 
-// Output formats, selected with outputFormat= in config.ini
 enum class OutputFormat {
 	Mp3,
 	Flac
 };
 
-// Parameters of the recorded stream
 struct AudioFormat {
 	int sampleRate = 0;
 	int channels = 0;	// 1 or 2
 };
 
-// Per-format encoder settings
 struct EncoderSettings {
 	int mp3BitrateKbps = 320;
 	uint32_t flacCompressionLevel = 5;	// 0 (fastest) to 8 (smallest)
@@ -83,5 +80,4 @@ const char* outputFormatExtension(OutputFormat format);
 // Display name, e.g. "MP3"
 const char* outputFormatName(OutputFormat format);
 
-// Create the encoder for a format
 STM_ERROR createEncoder(OutputFormat format, const EncoderSettings& settings, std::unique_ptr<audioEncoder>& out);

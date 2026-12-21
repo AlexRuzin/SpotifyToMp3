@@ -19,7 +19,7 @@ Recording a long playlist takes as long as playing it, and songs are often added
 To follow a playlist that keeps growing, set ```watchIntervalMinutes``` (for example ```30```). Once the playlist is recorded, the app stays running, checks the playlist at that interval, and records what was added, until you press Ctrl+C. A failed check (network down, Spotify closed) is logged and tried again at the next interval. Watching only adds recordings: tracks removed from the playlist keep their files.
 
 ### Network errors
-Spotify requests that fail for a reason that usually goes away on its own are retried. That covers DNS failures, connection drops, timeouts, HTTP 429 (rate limited) and HTTP 5xx. The waits are 2, 4, 8, 16, 30 and 30 seconds, about a minute and a half in total, and a ```Retry-After``` from Spotify is honored. Each retry is logged with the request and curl's detail, for example ```CURL error 6 (Could not resolve host: api.spotify.com) from PUT https://api.spotify.com/v1/me/player/pause?device_id=...; retry 1/6 in 2s```. Any other HTTP error is logged once with its status and response body. If the background token refresh still fails after its retries, it tries again every minute while the current access token is valid, and only stops the app when the token is about to expire.
+Spotify requests that fail for a reason that usually goes away on its own are retried. That covers DNS failures, connection drops, timeouts, HTTP 429 (rate limited) and HTTP 5xx. The waits are 2, 4, 8, 16, 30 and 30 seconds, about a minute and a half in total, and a ```Retry-After``` from Spotify is honored. Each retry is logged with the request and curl's detail, for example ```CURL error 6 (Could not resolve host: api.spotify.com) from PUT https://api.spotify.com/v1/me/player/pause?device_id=...; retry 1/6 in 2s```. Any other HTTP error is logged once with its status and response body. If the background token refresh still fails after its retries, it tries again every minute while the current access token is valid, and only stops the app when the token is about to expire. If Spotify rejects the refresh token outright, or the retries run out, the app stops the way Ctrl+C does: the unfinished track is deleted, Spotify is paused, and the error is reported. If a request finds the access token already expired (for example after the PC slept), the app refreshes it and sends the request again.
 
 ### Choosing devices
 Two different devices are involved:
@@ -37,7 +37,7 @@ It prints every audio input device (with its index, audio API, channels and samp
 
 Run ```SpotifyToMp3.exe --help``` for all options.
 
-Compile in x86 to prevent issues with LAME encoder. 
+Build the x64 configuration (```Debug|x64``` or ```Release|x64```). The vcpkg packages, LAME included, are installed for x64; the older advice to build x86 for LAME doesn't apply to them. ```Release|x64``` links statically (vcpkg triplet ```x64-windows-static```), so its first build downloads and builds those packages.
 
 ### Output format
 Set ```outputFormat``` in config.ini to ```mp3``` (default) or ```flac```.

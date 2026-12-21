@@ -13,7 +13,7 @@ typedef enum {
 	STM_ERR_API = -7,			// Spotify returned an error response
 	STM_ERR_AUTH = -8,			// missing or invalid access / refresh token
 	STM_ERR_AUDIO = -9,			// PortAudio failure
-	STM_ERR_ENCODER = -10,		// LAME failure
+	STM_ERR_ENCODER = -10,		// LAME or libFLAC failure
 	STM_ERR_CONFIG = -11,		// config file missing or invalid
 	STM_ERR_INPUT = -12,			// console input closed
 	STM_ERR_TIMEOUT = -13,		// gave up waiting (e.g. for the browser login)

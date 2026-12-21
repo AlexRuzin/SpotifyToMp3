@@ -25,6 +25,15 @@ constexpr int interruptedExitCode = 130;
 std::atomic<int> deferDepth{ 0 };
 std::atomic<bool> stopRequested{ false };
 
+// STM_OK until the first stop request; then that request's reason
+std::atomic<int> firstStopReason{ STM_OK };
+
+void recordStopReason(STM_ERROR reason)
+{
+	int expected = STM_OK;
+	firstStopReason.compare_exchange_strong(expected, static_cast<int>(reason));
+}
+
 void exitNow(int code)
 {
 	console::restore();
@@ -40,6 +49,7 @@ BOOL WINAPI onConsoleCtrl(DWORD type)
 		return FALSE;
 	}
 
+	recordStopReason(STM_ERR_INTERRUPTED);
 	if (deferDepth.load() > 0 && !stopRequested.exchange(true)) {
 		logger::raw("\n");
 		logger::warn("Stopping after cleaning up the current track... (press Ctrl+C again to quit immediately)");
@@ -78,6 +88,17 @@ STM_ERROR interrupt::install()
 bool interrupt::requested()
 {
 	return stopRequested.load();
+}
+
+void interrupt::requestStop(STM_ERROR reason)
+{
+	recordStopReason(reason == STM_OK ? STM_ERR_GENERIC : reason);
+	stopRequested = true;
+}
+
+STM_ERROR interrupt::stopReason()
+{
+	return static_cast<STM_ERROR>(firstStopReason.load());
 }
 
 interrupt::deferGuard::deferGuard()

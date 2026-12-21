@@ -36,29 +36,17 @@ namespace {
 
 const std::string configFilename = "config.ini";
 
-// Default for outputDirectory=, relative to config.ini's folder
 const char* const defaultOutputDirectory = "./playlists";
 
 enum class Mode {
-	// Use ini to configure a static playlist
 	Static,
-
-	// Interactively select a playlist
 	Search,
-
-	// Specify a playlist ID
 	IdOnly
 };
 
-// Where the refresh token is kept between runs
 enum class TokenStorage {
-	// Windows Credential Manager (default)
 	CredentialManager,
-
-	// Never written anywhere; log in through the browser on every run
 	Memory,
-
-	// Plain text in config.ini
 	ConfigFile
 };
 
@@ -77,28 +65,22 @@ struct Config {
 
 	uint32_t accessTokenRefresh = 0; // minutes
 
-	// Loopback port for the browser login redirect (http://127.0.0.1:<port>/callback)
 	uint16_t redirectPort = oauth::defaultRedirectPort;
 
 	TokenStorage tokenStorage = TokenStorage::CredentialManager;
 
-	// Seconds to wait for the browser login
 	uint32_t loginTimeoutSeconds = oauth::defaultLoginTimeoutSeconds;
 
-	// Recording format; see audioEncoder.h
 	OutputFormat outputFormat = OutputFormat::Mp3;
 	EncoderSettings encoderSettings;
 
 	// Where playlist folders are created. A relative path is relative to the folder holding config.ini
 	std::filesystem::path outputDirectory;
 
-	// Continue an interrupted playlist after its last finished track, instead of starting over
 	bool resume = true;
 
-	// Delete the playlist folder before recording from the first track
 	bool cleanPlaylistFolder = true;
 
-	// Pause before each track, so the audio device and Spotify client can settle
 	uint32_t trackDelayMs = 3000;
 
 	// After recording, keep checking the playlist for added tracks every this many minutes (0 = off)
@@ -114,7 +96,6 @@ void sleepMs(uint32_t ms)
 }
 
 // Locate the config file by checking the executable's directory, then each parent directory.
-// Returns STM_ERR_NOT_FOUND if it is not found anywhere up to the drive root.
 STM_ERROR findConfigFile(std::filesystem::path& out)
 {
 	wchar_t exePath[MAX_PATH];
@@ -610,7 +591,6 @@ STM_ERROR searchConsole(spotify& s, spotify::PLAYLIST& out)
 	}
 }
 
-// Ask for a playlist until a valid ID, spotify:playlist: URI or open.spotify.com link is entered
 STM_ERROR promptPlaylistId(std::string& out)
 {
 	out.clear();
@@ -648,10 +628,9 @@ bool sleepUnlessInterrupted(uint32_t ms)
 	return !interrupt::requested();
 }
 
-bool displayTrackProgress(uint32_t durationMs, spotify& s)
+// Show a progress bar for the length of the track. Returns false if a stop was requested.
+bool displayTrackProgress(uint32_t durationMs)
 {
-	const std::unique_lock<std::mutex> apiLock = s.holdApi();
-
 	const uint32_t seconds = durationMs / 1000;
 	ProgressBar pb(seconds, 40);
 	for (uint32_t i = 0; i < seconds; i++) {
@@ -736,7 +715,6 @@ bool isTrackRecorded(const std::filesystem::path& dir, const spotify::TRACK& tra
 	return false;
 }
 
-// Fills `recorded` with one flag per track: true if that track already has a finished file in `dir`
 void findRecordedTracks(const std::filesystem::path& dir, const std::vector<spotify::TRACK>& tracks,
 	std::vector<bool>& recorded)
 {
@@ -777,7 +755,7 @@ STM_ERROR recordTrack(spotify& spot, const spotify::TRACK& track, const std::fil
 		return err;
 	}
 
-	const bool completed = displayTrackProgress(track.duration, spot);
+	const bool completed = displayTrackProgress(track.duration);
 
 	// Close the file before pausing: the pause request can take a while when it has to be retried,
 	// and nothing played after the track ends should land in the recording
@@ -837,6 +815,11 @@ STM_ERROR recordTrackList(spotify& spot, const std::vector<spotify::TRACK>& trac
 	const std::filesystem::path& playlistDir, PaDeviceIndex audioDevice, const Config& cfg)
 {
 	for (size_t i = 0; i < tracks.size(); i++) {
+		// A stop requested between tracks (e.g. the token refresh failed) must not start another one
+		if (interrupt::requested()) {
+			return STM_ERR_INTERRUPTED;
+		}
+
 		const spotify::TRACK& track = tracks[i];
 		if (skipRecorded && isTrackRecorded(playlistDir, track)) {
 			logger::info("Skipping duplicate: ", track.artistName, " - ", track.trackName);
@@ -847,8 +830,9 @@ STM_ERROR recordTrackList(spotify& spot, const std::vector<spotify::TRACK>& trac
 			" Artist: ", track.artistName, " (", track.album, ")");
 		logger::info("Track Length: ", formatTrackLength(track.duration));
 
-		// Give the audio device / Spotify client time to settle between tracks
-		sleepMs(cfg.trackDelayMs);
+		if (!sleepUnlessInterrupted(cfg.trackDelayMs)) {
+			return STM_ERR_INTERRUPTED;
+		}
 
 		const STM_ERROR err = recordTrack(spot, track, playlistDir, audioDevice, cfg);
 		if (err != STM_OK) {
@@ -1045,7 +1029,6 @@ STM_ERROR printAudioDevices(const Config& cfg)
 	return STM_OK;
 }
 
-// test
 STM_ERROR printSpotifyDevices(const Config& cfg, const std::filesystem::path& configPath)
 {
 	std::string savedRefreshToken;
@@ -1363,6 +1346,13 @@ int main(int argc, char** argv)
 	}
 
 	console::restore();
+
+	// A stop requested by the app itself (e.g. the token refresh failed) winds down like Ctrl+C,
+	// but is reported as the error that caused it
+	if (err == STM_ERR_INTERRUPTED && interrupt::stopReason() != STM_OK) {
+		err = interrupt::stopReason();
+	}
+
 	if (err == STM_ERR_INTERRUPTED) {
 		logger::info("Stopped by Ctrl+C. Finished tracks are kept; the unfinished one was deleted");
 

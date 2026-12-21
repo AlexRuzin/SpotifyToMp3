@@ -7,7 +7,6 @@
 class commandLine
 {
 public:
-	// What the program should do this run
 	enum class Command {
 		Record,			// no option: record a playlist as configured in config.ini
 		ListDevices,	// --list-devices

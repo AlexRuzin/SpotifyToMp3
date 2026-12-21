@@ -14,7 +14,6 @@ namespace oauth
 
 constexpr uint16_t defaultRedirectPort = 8888;
 
-// Default time to wait for the user to finish logging in
 constexpr uint32_t defaultLoginTimeoutSeconds = 180;
 
 // True if a config value holds something real: not empty, not the "unknown" default,

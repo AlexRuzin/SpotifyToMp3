@@ -29,10 +29,15 @@ std::filesystem::path utf8ToPath(const std::string& utf8);
 // Path as UTF-8 text, for logging. Never fails or throws, unlike path::string() on MSVC.
 std::string pathToUtf8(const std::filesystem::path& path);
 
-// Strip characters that are not allowed in Windows file names.
+// Longest name sanitizeFilename() returns, in UTF-16 code units. Windows allows 255 per path
+// component; this leaves room for an extension plus ".part" (".flac.part" is 10).
+constexpr size_t maxFilenameUnits = 200;
+
+// Make UTF-8 text usable as a Windows file or folder name: remove \ / : * ? " < > | and control
+// characters, trim leading spaces and trailing spaces and dots (Windows drops those), and cut it to
+// maxFilenameUnits without splitting a character. Never returns an empty string ("_" instead).
 std::string sanitizeFilename(std::string name);
 
-// Ordered key/value pairs for a query string or form body
 typedef std::vector<std::pair<std::string, std::string> > QueryParams;
 
 // Percent-encode everything except unreserved characters (RFC 3986), using libcurl.

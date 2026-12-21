@@ -52,13 +52,78 @@ STM_ERROR shared::createDirectory(const fs::path& dir)
     return ec ? STM_ERR_IO : STM_OK;
 }
 
-std::string shared::sanitizeFilename(std::string name)
+namespace {
+
+bool isForbiddenFilenameByte(char c)
 {
     static const std::string illegalChars = "\\/:*?\"<>|";
+    const uint8_t b = static_cast<uint8_t>(c);
 
-    name.erase(std::remove_if(name.begin(), name.end(),
-        [](char c) { return illegalChars.find(c) != std::string::npos; }),
-        name.end());
+    // Bytes of multi-byte UTF-8 characters are all >= 0x80, so this never cuts a character apart
+    return b < 0x20 || b == 0x7F || illegalChars.find(c) != std::string::npos;
+}
+
+// Remove trailing spaces and dots, which Windows silently drops from file names
+void trimFilenameEnd(std::string& name)
+{
+    while (!name.empty() && (name[name.size() - 1] == ' ' || name[name.size() - 1] == '.')) {
+        name.erase(name.size() - 1);
+    }
+}
+
+// Byte length of the UTF-8 sequence starting with `lead`, as MultiByteToWideChar would read it.
+// A stray continuation byte or invalid lead byte counts as one byte (it becomes one U+FFFD)
+size_t utf8SequenceLength(uint8_t lead)
+{
+    if (lead >= 0xC2 && lead <= 0xDF) {
+        return 2;
+    }
+
+    if (lead >= 0xE0 && lead <= 0xEF) {
+        return 3;
+    }
+
+    if (lead >= 0xF0 && lead <= 0xF4) {
+        return 4;
+    }
+
+    return 1;
+}
+
+}
+
+std::string shared::sanitizeFilename(std::string name)
+{
+    name.erase(std::remove_if(name.begin(), name.end(), isForbiddenFilenameByte), name.end());
+
+    size_t start = 0;
+    while (start < name.size() && name[start] == ' ') {
+        start++;
+    }
+
+    name.erase(0, start);
+    trimFilenameEnd(name);
+
+    // Cut at a character boundary once the UTF-16 length would pass the limit.
+    // 4-byte UTF-8 characters (emoji, ...) take two UTF-16 units
+    size_t units = 0;
+    size_t pos = 0;
+    while (pos < name.size()) {
+        const size_t length = (std::min)(utf8SequenceLength(static_cast<uint8_t>(name[pos])), name.size() - pos);
+        const size_t charUnits = length == 4 ? 2 : 1;
+        if (units + charUnits > maxFilenameUnits) {
+            name.erase(pos);
+            trimFilenameEnd(name);
+            break;
+        }
+
+        units += charUnits;
+        pos += length;
+    }
+
+    if (name.empty()) {
+        name = "_";
+    }
 
     return name;
 }

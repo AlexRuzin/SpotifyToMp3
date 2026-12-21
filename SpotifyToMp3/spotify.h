@@ -39,7 +39,7 @@ public:
 	// Runs while API calls are blocked, so it must not call back into this class.
 	typedef std::function<void(const std::string&)> RefreshTokenCallback;
 
-	// accessRefreshRate is in minutes. No client secret: login uses the Authorization Code flow with PKCE
+	// accessRefreshRate is in minutes
 	spotify(std::string clientId, uint32_t accessRefreshRate);
 	spotify(std::string clientId, std::string refreshToken, uint32_t accessRefreshRate);
 	~spotify();
@@ -66,20 +66,16 @@ public:
 	STM_ERROR exchangeAuthorizationCode(const std::string& code, const std::string& redirectUri,
 		const std::string& codeVerifier);
 
-	// Resume playback on the primary device
 	STM_ERROR cmdResumePlayback();
 
-	// Start playback of a specific track on the primary device
 	STM_ERROR cmdResumePlaybackTrack(const std::string& trackId);
 
 	// Pause playback on the primary device. Playback that already stopped counts as paused.
 	// Returns STM_ERR_API if Spotify refuses for another reason
 	STM_ERROR cmdPausePlayback();
 
-	// Fetch details for a single playlist
 	STM_ERROR getPlaylistDetails(const std::string& playlistId, PLAYLIST& out);
 
-	// Search for playlists matching a query string
 	STM_ERROR returnAllPlaylists(const std::string& playlistQueryString, std::vector<PLAYLIST>& out);
 
 	// Search for a playlist by exact name and owner; stores the result as the target playlist.
@@ -102,12 +98,6 @@ public:
 		return targetPlaylistId;
 	}
 
-	// Block all API calls (including background token refresh) while the returned lock is held
-	std::unique_lock<std::mutex> holdApi()
-	{
-		return std::unique_lock<std::mutex>(apiSync);
-	}
-
 	// A Spotify Connect device (a Spotify app that can play, e.g. on this PC)
 	struct SDEVICE {
 		std::string id;
@@ -119,7 +109,6 @@ public:
 		uint32_t volumePercent = 0;
 	};
 
-	// List the Spotify Connect devices that are online right now
 	STM_ERROR getDeviceList(std::vector<SDEVICE>& out);
 
 private:
@@ -137,14 +126,16 @@ private:
 	// Serializes all API calls
 	std::mutex apiSync;
 
-	// Background token refresh
 	std::thread refreshThread;
 	std::mutex stopMutex;
 	std::condition_variable stopCv;
 	bool stopRequested = false;
 
-	// Generate an access token from the refresh token
+	// Generate an access token from the refresh token. Takes apiSync.
 	STM_ERROR authRefreshToken();
+
+	// Same as authRefreshToken(), for a caller that already holds apiSync
+	STM_ERROR authRefreshTokenLocked();
 
 	// Store a refresh token from a token response and notify the callback if it changed.
 	// The caller must hold apiSync.
@@ -162,8 +153,15 @@ private:
 		const std::vector<std::string>& headers, const std::string* body, std::string& response, uint32_t& httpStatus);
 
 	// Same as request(), with the bearer token attached. Returns STM_ERR_AUTH without a token.
+	// The caller must hold apiSync.
 	STM_ERROR authedRequest(const std::string& verb, const std::string& url,
 		const std::string* body, std::string& response);
+
+	// Same as requestWithStatus(), with the bearer token attached. If Spotify answers 401 (the access
+	// token expired, e.g. after the PC slept), the token is refreshed and the request sent once more.
+	// Returns STM_ERR_AUTH without a token or if that refresh fails. The caller must hold apiSync.
+	STM_ERROR authedRequestWithStatus(const std::string& verb, const std::string& url,
+		const std::string* body, std::string& response, uint32_t& httpStatus);
 
 	// Authenticated GET whose response is parsed as JSON. The caller must hold apiSync.
 	STM_ERROR getJson(const std::string& url, rapidjson::Document& doc);

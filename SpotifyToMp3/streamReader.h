@@ -10,7 +10,6 @@
 class streamReader
 {
 public:
-	// A PortAudio device that can record
 	struct INPUT_DEVICE {
 		PaDeviceIndex index = paNoDevice;
 		std::string name;

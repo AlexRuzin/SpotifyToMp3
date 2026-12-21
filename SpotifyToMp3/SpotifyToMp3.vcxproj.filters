@@ -30,6 +30,9 @@
     <ClCompile Include="audioEncoder.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="audioRecorder.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="mp3Encoder.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>

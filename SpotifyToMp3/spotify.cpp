@@ -30,8 +30,6 @@ size_t writeCallback(void* contents, size_t size, size_t nmemb, void* userp)
 	return size * nmemb;
 }
 
-// --- HTTP retry policy ---
-
 // Delay before each retry of a failed request, in seconds. A request is tried once plus once per entry,
 // so a network outage of about a minute and a half (DNS hiccup, Wi-Fi reconnect) is ridden out.
 const uint32_t retryDelaysSeconds[] = { 2, 4, 8, 16, 30, 30 };
@@ -43,10 +41,8 @@ constexpr uint32_t maxRetryAfterSeconds = 60;
 constexpr long connectTimeoutSeconds = 15;
 constexpr long requestTimeoutSeconds = 30;
 
-// Longest part of an error response body that is logged
 constexpr size_t maxLoggedBodyLength = 500;
 
-// Transport errors that can go away on their own, so the request is worth sending again
 bool isTransientCurlError(CURLcode rc)
 {
 	switch (rc) {
@@ -67,7 +63,6 @@ bool isTransientCurlError(CURLcode rc)
 	}
 }
 
-// Rate limiting and server-side failures that Spotify recovers from
 bool isTransientHttpStatus(uint32_t status)
 {
 	return status == 429 || status == 500 || status == 502 || status == 503 || status == 504;
@@ -82,7 +77,6 @@ std::string truncateForLog(const std::string& text)
 	return text.substr(0, maxLoggedBodyLength) + "... (" + std::to_string(text.size()) + " bytes)";
 }
 
-// Sleep in short slices; returns false early if the user pressed Ctrl+C
 bool sleepUnlessInterrupted(uint32_t seconds)
 {
 	const uint32_t sliceMs = 100;
@@ -202,7 +196,6 @@ bool getBool(const rapidjson::Value& v, const char* key, bool def = false)
 	return (m && m->IsBool()) ? m->GetBool() : def;
 }
 
-// Returns the member, or logs and returns nullptr if it is missing
 const rapidjson::Value* requireMember(const rapidjson::Value& v, const char* key)
 {
 	const rapidjson::Value* m = member(v, key);
@@ -213,7 +206,6 @@ const rapidjson::Value* requireMember(const rapidjson::Value& v, const char* key
 	return m;
 }
 
-// Returns the array member, or logs and returns nullptr if it is missing or not an array
 const rapidjson::Value* requireArray(const rapidjson::Value& v, const char* key)
 {
 	const rapidjson::Value* m = requireMember(v, key);
@@ -469,16 +461,48 @@ STM_ERROR spotify::requestWithStatus(const std::string& verb, const std::string&
 	}
 }
 
-STM_ERROR spotify::authedRequest(const std::string& verb, const std::string& url,
-	const std::string* body, std::string& response)
+STM_ERROR spotify::authedRequestWithStatus(const std::string& verb, const std::string& url,
+	const std::string* body, std::string& response, uint32_t& httpStatus)
 {
+	httpStatus = 0;
 	if (accessToken.empty()) {
 		logger::error("No access token; call startAccessTokenRefresh() first");
 
 		return STM_ERR_AUTH;
 	}
 
-	return request(verb, url, { "Authorization: Bearer " + accessToken }, body, response);
+	STM_ERROR err = requestWithStatus(verb, url, { "Authorization: Bearer " + accessToken }, body, response, httpStatus);
+	if (err != STM_OK || httpStatus != 401) {
+		return err;
+	}
+
+	// The access token expired before the background refresh replaced it: refresh now and try once more
+	logger::info("Access token expired; refreshing it and retrying ", verb, " ", url);
+	err = authRefreshTokenLocked();
+	if (err != STM_OK) {
+		logger::error("Could not refresh the expired access token");
+
+		return err;
+	}
+
+	return requestWithStatus(verb, url, { "Authorization: Bearer " + accessToken }, body, response, httpStatus);
+}
+
+STM_ERROR spotify::authedRequest(const std::string& verb, const std::string& url,
+	const std::string* body, std::string& response)
+{
+	uint32_t httpStatus = 0;
+	const STM_ERROR err = authedRequestWithStatus(verb, url, body, response, httpStatus);
+	if (err != STM_OK) {
+		return err;
+	}
+
+	// Retried statuses were already logged when the retries ran out
+	if (httpStatus >= 400 && !isTransientHttpStatus(httpStatus)) {
+		logger::warn("HTTP ", httpStatus, " from ", verb, " ", url, ": ", truncateForLog(response));
+	}
+
+	return STM_OK;
 }
 
 STM_ERROR spotify::getJson(const std::string& url, rapidjson::Document& doc)
@@ -565,13 +589,20 @@ void spotify::refreshTokenLoop()
 		if (err == STM_OK) {
 			lastRefresh = now;
 			wait = interval;
-			logger::info("Access token refreshed");
+
+			// Debug level: this runs while a track's progress bar is on screen
+			logger::debug("Access token refreshed");
 		}
 		else {
 			const std::chrono::minutes sinceRefresh = std::chrono::duration_cast<std::chrono::minutes>(now - lastRefresh);
 			if (err != STM_ERR_NETWORK || sinceRefresh >= giveUpAfter) {
-				logger::error("Error in refreshing token: ", stmErrorString(err));
-				std::_Exit(1);
+				// Stop the way Ctrl+C does, so the current track is cleaned up, Spotify is paused and
+				// main() reports this error
+				logger::raw("\n");
+				logger::error("Error in refreshing token: ", stmErrorString(err), "; stopping");
+				interrupt::requestStop(err);
+
+				return;
 			}
 
 			logger::warn("Error in refreshing token: ", stmErrorString(err), "; trying again in 1 minute (last refresh ",
@@ -587,6 +618,11 @@ STM_ERROR spotify::authRefreshToken()
 {
 	std::lock_guard<std::mutex> lock(apiSync);
 
+	return authRefreshTokenLocked();
+}
+
+STM_ERROR spotify::authRefreshTokenLocked()
+{
 	if (refreshToken.empty()) {
 		logger::error("refreshToken cannot be empty with authRefreshToken()");
 
@@ -647,7 +683,6 @@ STM_ERROR spotify::exchangeAuthorizationCode(const std::string& code, const std:
 
 	std::lock_guard<std::mutex> lock(apiSync);
 
-	// PKCE: the verifier proves this is the client that started the login, in place of a client secret
 	std::string postData;
 	STM_ERROR err = shared::buildQuery({
 		{ "grant_type", "authorization_code" },
@@ -697,17 +732,10 @@ STM_ERROR spotify::cmdPausePlayback()
 		return err;
 	}
 
-	if (accessToken.empty()) {
-		logger::error("No access token; call startAccessTokenRefresh() first");
-
-		return STM_ERR_AUTH;
-	}
-
 	const std::string url = webApi + "/me/player/pause" + device;
 	std::string response;
 	uint32_t httpStatus = 0;
-	err = requestWithStatus("PUT", url, { "Authorization: Bearer " + accessToken }, nullptr,
-		response, httpStatus);
+	err = authedRequestWithStatus("PUT", url, nullptr, response, httpStatus);
 	if (err != STM_OK) {
 		return err;
 	}
@@ -938,10 +966,13 @@ STM_ERROR spotify::enumTracksPlaylist(const std::string& playlistId, uint32_t nu
 				artistName = getString((*artists)[0], "name");
 			}
 
+			// The release year comes from the album's release_date ("2020", "2020-01" or "2020-01-31").
 			std::string albumName;
+			uint32_t releaseYear = 0;
 			const rapidjson::Value* album = member(*track, "album");
 			if (album) {
 				albumName = getString(*album, "name");
+				releaseYear = parseYear(getString(*album, "release_date"));
 			}
 
 			trackList.push_back(TRACK{
@@ -950,7 +981,7 @@ STM_ERROR spotify::enumTracksPlaylist(const std::string& playlistId, uint32_t nu
 				getString(*track, "name"),
 				getUint(*track, "duration_ms"),
 				albumName,
-				parseYear(getString(*item, "added_at")),
+				releaseYear,
 				getUint(*track, "track_number"),
 				"unknown"
 			});
